@@ -68,7 +68,6 @@ async def self_ping_loop(config: Config) -> None:
     timeout = aiohttp.ClientTimeout(total=20)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         while True:
-            await asyncio.sleep(SELF_PING_INTERVAL_SECONDS)
             try:
                 async with session.get(url) as response:
                     await response.read()
@@ -77,3 +76,4 @@ async def self_ping_loop(config: Config) -> None:
                 raise
             except Exception as exc:
                 logger.warning("Self-ping failed: %s", exc)
+            await asyncio.sleep(SELF_PING_INTERVAL_SECONDS)
