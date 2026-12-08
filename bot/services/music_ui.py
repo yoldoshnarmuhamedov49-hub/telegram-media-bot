@@ -52,7 +52,7 @@ async def send_music_results(
     results: list[dict[str, Any]],
     source: str = "search",
     recognized: dict[str, Any] | None = None,
-) -> None:
+) -> str:
     session_id = await create_music_session(
         user_id=user_id,
         query=query,
@@ -66,3 +66,4 @@ async def send_music_results(
         text,
         reply_markup=music_page_keyboard(session_id, 0, len(results)),
     )
+    return session_id

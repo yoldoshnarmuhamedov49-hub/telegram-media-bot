@@ -360,26 +360,143 @@ def _merge_results(source_lists: list[list[dict[str, Any]]], limit: int) -> list
     return merged
 
 
+SEARCH_CACHE_TTL_SECONDS = 15 * 60
+_SEARCH_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_SOURCE_ORDER = ("soundcloud", "hitmotop", "youtube")
+
+
+def _normalize_query(query: str) -> str:
+    return " ".join(str(query or "").split())[:300]
+
+
+def _cache_get(query_key: str) -> list[dict[str, Any]] | None:
+    entry = _SEARCH_CACHE.get(query_key)
+    if entry is None:
+        return None
+    expires_at, results = entry
+    if expires_at < asyncio.get_running_loop().time():
+        _SEARCH_CACHE.pop(query_key, None)
+        return None
+    return [dict(item) for item in results]
+
+
+def _cache_set(query: str, results: list[dict[str, Any]]) -> None:
+    import time
+
+    now = time.monotonic()
+    expired = [key for key, value in _SEARCH_CACHE.items() if value[0] < now]
+    for key in expired:
+        _SEARCH_CACHE.pop(key, None)
+    _SEARCH_CACHE[query] = (now + SEARCH_CACHE_TTL_SECONDS, [dict(item) for item in results])
+    while len(_SEARCH_CACHE) > 200:
+        oldest = next(iter(_SEARCH_CACHE))
+        _SEARCH_CACHE.pop(oldest, None)
+
+
+def _source_tasks(query: str) -> dict[str, asyncio.Task[list[dict[str, Any]]]]:
+    return {
+        "soundcloud": asyncio.create_task(asyncio.to_thread(_search_soundcloud_sync, query)),
+        "hitmotop": asyncio.create_task(_search_hitmotop(query)),
+        "youtube": asyncio.create_task(asyncio.to_thread(_search_youtube_music_sync, query)),
+    }
+
+
+def _finished_result(task: asyncio.Task[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    if task.cancelled():
+        return []
+    exc = task.exception()
+    if exc is not None:
+        logger.warning("Music source failed: %s", exc)
+        return []
+    result = task.result()
+    return result if isinstance(result, list) else []
+
+
+def _ordered_lists(by_name: dict[str, list[dict[str, Any]]]) -> list[list[dict[str, Any]]]:
+    return [by_name.get(name, []) for name in _SOURCE_ORDER]
+
+
+async def _complete_search(
+    query_key: str,
+    first_by_name: dict[str, list[dict[str, Any]]],
+    pending_by_name: dict[str, asyncio.Task[list[dict[str, Any]]]],
+    limit: int,
+) -> list[dict[str, Any]]:
+    by_name = dict(first_by_name)
+    if pending_by_name:
+        done_names, pending_names = await asyncio.wait(
+            set(pending_by_name.values()),
+            timeout=6,
+        )
+        for name, task in pending_by_name.items():
+            if task in done_names:
+                by_name[name] = _finished_result(task)
+            else:
+                task.cancel()
+                by_name[name] = []
+        _ = pending_names
+    merged = _merge_results(_ordered_lists(by_name), limit)
+    _cache_set(query_key, merged)
+    return merged
+
+
+async def search_first_page(
+    query: str, limit: int = SEARCH_LIMIT
+) -> tuple[list[dict[str, Any]], asyncio.Task[list[dict[str, Any]]] | None]:
+    clean_query = _normalize_query(query)
+    if not clean_query:
+        return [], None
+    query_key = clean_query.lower()
+    cached = _cache_get(query_key)
+    if cached is not None:
+        return cached[:limit], None
+
+    tasks = _source_tasks(clean_query)
+    done, pending = await asyncio.wait(set(tasks.values()), timeout=2.0)
+    by_name: dict[str, list[dict[str, Any]]] = {}
+    pending_by_name: dict[str, asyncio.Task[list[dict[str, Any]]]] = {}
+    for name, task in tasks.items():
+        if task in done:
+            by_name[name] = _finished_result(task)
+        else:
+            pending_by_name[name] = task
+    merged = _merge_results(_ordered_lists(by_name), limit)
+    if pending_by_name and len(merged) >= 10:
+        background = asyncio.create_task(
+            _complete_search(query_key, by_name, pending_by_name, limit)
+        )
+        return merged, background
+    if pending_by_name:
+        done2, _pending2 = await asyncio.wait(set(pending_by_name.values()), timeout=1.5)
+        for name, task in pending_by_name.items():
+            if task in done2:
+                by_name[name] = _finished_result(task)
+            else:
+                task.cancel()
+                by_name[name] = []
+        merged = _merge_results(_ordered_lists(by_name), limit)
+    _cache_set(query_key, merged)
+    return merged, None
+
+
 async def search_music(query: str, limit: int = SEARCH_LIMIT) -> list[dict[str, Any]]:
-    clean_query = " ".join(str(query or "").split())[:300]
+    clean_query = _normalize_query(query)
     if not clean_query:
         return []
-    gathered = await asyncio.gather(
-        asyncio.to_thread(_search_soundcloud_sync, clean_query),
-        _search_hitmotop(clean_query),
-        asyncio.to_thread(_search_youtube_music_sync, clean_query),
-        return_exceptions=True,
-    )
-    source_lists: list[list[dict[str, Any]]] = []
-    for item in gathered:
-        if isinstance(item, Exception):
-            logger.warning("Music source failed: %s", item)
-            source_lists.append([])
-        elif isinstance(item, list):
-            source_lists.append(item)
-        else:
-            source_lists.append([])
-    return _merge_results(source_lists, max(1, int(limit or SEARCH_LIMIT)))
+    limit_value = max(1, int(limit or SEARCH_LIMIT))
+    query_key = clean_query.lower()
+    cached = _cache_get(query_key)
+    if cached is not None:
+        return cached[:limit_value]
+
+    results, background = await search_first_page(clean_query, limit=limit_value)
+    if background is None:
+        return results
+    try:
+        return await asyncio.wait_for(background, timeout=6)
+    except Exception as exc:
+        logger.debug("Background search completion failed: %s", exc)
+        return results
 
 
 async def search(query: str, limit: int = SEARCH_LIMIT) -> list[dict[str, Any]]:
@@ -462,8 +579,8 @@ def extract_mp3(video_path: Path, output_path: Path) -> Path:
             "-vn",
             "-acodec",
             "libmp3lame",
-            "-b:a",
-            "192k",
+            "-q:a",
+            "4",
             "-id3v2_version",
             "3",
             str(output_path),
@@ -519,24 +636,12 @@ def _download_audio_sync(url: str, directory: str, youtube: bool = False) -> tup
     options = _base_opts(youtube=youtube)
     options.update(
         {
-            "format": "bestaudio/best",
+            "format": "bestaudio[ext=m4a]/bestaudio[ext=mp3]/bestaudio/best",
             "outtmpl": str(Path(directory) / "audio-%(id)s.%(ext)s"),
             "noplaylist": True,
             "overwrites": True,
             "max_filesize": MAX_UPLOAD_SIZE,
             "writethumbnail": False,
-            "postprocessors": [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "192",
-                },
-                {
-                    "key": "FFmpegMetadata",
-                    "add_metadata": True,
-                    "add_chapters": False,
-                },
-            ],
         }
     )
     try:
@@ -548,12 +653,29 @@ def _download_audio_sync(url: str, directory: str, youtube: bool = False) -> tup
             raise FileTooLargeError("Audio fayl 50 MB limitidan katta.") from exc
         raise MediaDownloadError(str(exc)) from exc
     summary = _summarize_info(info)
-    path = _find_largest(directory, {".mp3"})
-    if path is None:
-        path = _find_largest(directory, AUDIO_EXTENSIONS)
+    path = _find_largest(directory, AUDIO_EXTENSIONS)
     if path is None:
         raise MediaDownloadError("Audio fayl yuklanmadi.")
-    if path.suffix.lower() != ".mp3":
+    suffix = path.suffix.lower()
+    if suffix in {".mp3", ".m4a"}:
+        pass
+    elif suffix == ".aac":
+        converted = Path(directory) / "converted.m4a"
+        _run_ffmpeg(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(path),
+                "-vn",
+                "-c",
+                "copy",
+                str(converted),
+            ]
+        )
+        path.unlink(missing_ok=True)
+        path = converted
+    else:
         converted = Path(directory) / "converted.mp3"
         _run_ffmpeg(
             [
@@ -564,8 +686,8 @@ def _download_audio_sync(url: str, directory: str, youtube: bool = False) -> tup
                 "-vn",
                 "-acodec",
                 "libmp3lame",
-                "-b:a",
-                "192k",
+                "-q:a",
+                "4",
                 str(converted),
             ]
         )
@@ -635,6 +757,27 @@ def _result_summary(result: dict[str, Any], info: dict[str, Any] | None = None) 
     }
 
 
+def _audio_duration(path: Path) -> int:
+    try:
+        from mutagen import File as MutagenFile
+
+        audio = MutagenFile(str(path))
+        if audio is not None and getattr(audio, "info", None) is not None:
+            return int(float(getattr(audio.info, "length", 0) or 0))
+    except Exception as exc:
+        logger.debug("Audio duration probe failed: %s", exc)
+    return 0
+
+
+def _ensure_full_length(path: Path, result: dict[str, Any]) -> None:
+    expected = _duration_int(result.get("duration"))
+    if expected <= 35:
+        return
+    probed = _audio_duration(path)
+    if probed > 0 and probed < expected * 0.5 and expected - probed > 10:
+        raise MediaDownloadError("Qisqa preview fayl yuklandi, to'liq trek topilmadi.")
+
+
 async def _download_result_once(result: dict[str, Any], directory: str) -> tuple[Path, dict[str, Any]]:
     source = str(result.get("source") or "")
     url = str(result.get("url") or "")
@@ -642,46 +785,79 @@ async def _download_result_once(result: dict[str, Any], directory: str) -> tuple
         direct_url = str(result.get("direct_url") or url or "")
         if direct_url:
             path = await _download_direct_mp3(direct_url, directory)
+            _ensure_full_length(path, result)
             return path, _result_summary(result)
     if source == "youtube":
         path, info = await asyncio.to_thread(_download_audio_sync, url, directory, True)
+        _ensure_full_length(path, result)
         return path, _result_summary(result, info)
     path, info = await asyncio.to_thread(_download_audio_sync, url, directory, False)
+    _ensure_full_length(path, result)
     return path, _result_summary(result, info)
 
 
+async def _download_fallback_once(result: dict[str, Any], directory: str) -> tuple[Path, dict[str, Any]]:
+    performer = str(result.get("performer") or result.get("artist") or "").strip()
+    title = str(result.get("title") or "").strip()
+    query = f"{performer} {title}".strip() or title
+    if not query:
+        raise MediaDownloadError("Fallback uchun so'rov topilmadi.")
+    candidates = await search_music(query, limit=20)
+    ordered = [item for item in candidates if str(item.get("id")) != str(result.get("id"))]
+    ordered.extend(candidates)
+    last_exc: Exception | None = None
+    for candidate in ordered[:8]:
+        try:
+            path, info = await _download_result_once(candidate, directory)
+            merged = dict(info)
+            if title:
+                merged["title"] = title
+            if performer:
+                merged["performer"] = performer
+                merged["uploader"] = performer
+                merged["artist"] = performer
+            return path, merged
+        except FileTooLargeError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            continue
+    raise MediaDownloadError(str(last_exc or "Fallback trek topilmadi."))
+
+
 async def download_track(result: dict[str, Any], directory: str) -> tuple[Path, dict[str, Any]]:
-    try:
-        return await _download_result_once(result, directory)
-    except FileTooLargeError:
-        raise
-    except Exception as primary_exc:
-        performer = str(result.get("performer") or result.get("artist") or "").strip()
-        title = str(result.get("title") or "").strip()
-        query = f"{performer} {title}".strip() or title
-        if not query:
-            raise MediaDownloadError(str(primary_exc)) from primary_exc
-        candidates = await search_music(query, limit=20)
-        ordered = [item for item in candidates if str(item.get("id")) != str(result.get("id"))]
-        ordered.extend(candidates)
-        last_exc: Exception | None = primary_exc
-        for candidate in ordered[:8]:
-            try:
-                path, info = await _download_result_once(candidate, directory)
-                merged = dict(info)
-                if title:
-                    merged["title"] = title
-                if performer:
-                    merged["performer"] = performer
-                    merged["uploader"] = performer
-                    merged["artist"] = performer
-                return path, merged
-            except FileTooLargeError:
-                raise
-            except Exception as exc:
-                last_exc = exc
-                continue
-        raise MediaDownloadError(str(last_exc or primary_exc)) from primary_exc
+    source = str(result.get("source") or "")
+    if source == "hitmotop":
+        try:
+            return await _download_result_once(result, directory)
+        except FileTooLargeError:
+            raise
+        except Exception:
+            return await _download_fallback_once(result, directory)
+
+    primary_task = asyncio.create_task(_download_result_once(result, directory))
+    fallback_task = asyncio.create_task(_download_fallback_once(result, directory))
+    tasks = (primary_task, fallback_task)
+    done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    for task in tasks:
+        if task in done and not task.cancelled() and task.exception() is None:
+            for other in pending:
+                other.cancel()
+            return task.result()
+    if pending:
+        done2, _pending2 = await asyncio.wait(pending)
+        for task in tasks:
+            if task in done2 and not task.cancelled() and task.exception() is None:
+                return task.result()
+    primary_exc = None
+    if primary_task.done() and not primary_task.cancelled():
+        primary_exc = primary_task.exception()
+    fallback_exc = None
+    if fallback_task.done() and not fallback_task.cancelled():
+        fallback_exc = fallback_task.exception()
+    if isinstance(primary_exc, FileTooLargeError) or isinstance(fallback_exc, FileTooLargeError):
+        raise FileTooLargeError("Audio fayl 50 MB limitidan katta.")
+    raise MediaDownloadError(str(fallback_exc or primary_exc or "Audio yuklanmadi."))
 
 
 def _download_media_sync(url: str, directory: str) -> list[Path]:

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import tempfile
 
@@ -15,6 +17,7 @@ from bot.database import (
     get_setting,
     record_download,
     save_audio_cache,
+    update_session_data,
 )
 from bot.keyboards import music_page_keyboard
 from bot.services import downloader
@@ -36,24 +39,56 @@ async def search_message(message: Message, bot: Bot) -> None:
     query = text[:300]
     wait_message = await message.reply("⏳")
     try:
-        results = await downloader.search_music(query)
+        results, background = await downloader.search_first_page(query)
+        if not results and background is not None:
+            results = await background
+            background = None
         if not results:
             await message.answer(
                 "❌ Hech narsa topilmadi. Boshqacha nom yozib ko'ring yoki havola yuboring."
             )
             return
-        await send_music_results(
+        session_id = await send_music_results(
             bot=bot,
             chat_id=message.chat.id,
             user_id=message.from_user.id,
             query=query,
             results=results,
         )
+        if background is not None:
+            async def _fill_session() -> None:
+                try:
+                    full_results = await background
+                    if full_results and len(full_results) > len(results):
+                        await update_session_data(
+                            session_id,
+                            {
+                                "query": query,
+                                "results": full_results,
+                                "page": 0,
+                                "source": "search",
+                                "recognized": {},
+                            },
+                        )
+                except Exception as exc:
+                    logger.debug("Background search fill failed: %s", exc)
+
+            asyncio.create_task(_fill_session())
     except Exception as exc:
         logger.exception("Search message failed: %s", exc)
         await message.answer("❌ Qidiruvda xatolik yuz berdi. Birozdan so'ng qayta urinib ko'ring.")
     finally:
         await safe_delete(wait_message)
+
+
+async def _upload_action_loop(bot: Bot, chat_id: int) -> None:
+    while True:
+        try:
+            await bot.send_chat_action(chat_id=chat_id, action="upload_audio")
+        except Exception as exc:
+            logger.debug("upload_audio action failed: %s", exc)
+            return
+        await asyncio.sleep(4)
 
 
 async def _send_track(bot: Bot, chat_id: int, result: dict) -> None:
@@ -62,6 +97,8 @@ async def _send_track(bot: Bot, chat_id: int, result: dict) -> None:
     cached = await get_audio_cache(track_key) if track_key else None
     if cached is not None:
         try:
+            with contextlib.suppress(Exception):
+                await bot.send_chat_action(chat_id=chat_id, action="upload_audio")
             await bot.send_audio(
                 chat_id=chat_id,
                 audio=cached.file_id,
@@ -77,7 +114,13 @@ async def _send_track(bot: Bot, chat_id: int, result: dict) -> None:
             await delete_audio_cache(track_key)
 
     with tempfile.TemporaryDirectory(prefix="melody-audio-") as directory:
-        path, info = await downloader.download_track(result, directory)
+        action_task = asyncio.create_task(_upload_action_loop(bot, chat_id))
+        try:
+            path, info = await downloader.download_track(result, directory)
+        finally:
+            action_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await action_task
         title = str(info.get("title") or result.get("title") or "Audio")[:64]
         performer = str(info.get("performer") or info.get("uploader") or result.get("performer") or result.get("artist") or "")[:64]
         try:
