@@ -74,7 +74,7 @@ async def main() -> None:
                 pass
     else:
         await bot.delete_webhook(drop_pending_updates=True)
-        await dp.start_polling(bot=bot, allowed_updates=Update.ALL_TYPES)
+        await dp.start_polling(bot, allowed_updates=None)
 
 
 if __name__ == "__main__":
