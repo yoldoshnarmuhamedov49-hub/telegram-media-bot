@@ -1,50 +1,49 @@
+from __future__ import annotations
+
 from aiogram import Router
-from aiogram.filters import Command
-from aiogram.fsm.context import FSMContext
-from aiogram.types import Message
+from aiogram.filters import Command, CommandStart
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from bot.client import bot
+from bot.config import load_config
+from bot.utils import esc
 
-router = Router()
-
-START_TEXT = (
-    "Assalomu alaykum!\n\n"
-    "Media yuklayish, Shazam va musiqa qidirish boti.\n\n"
-    "Botdan foydalanish:\n"
-    "1) YouTube yoki boshqa platforma havolasi yuboring.\n"
-    "2) Oddiy qidiruv matni yuboring.\n\n"
-    "Buyruqlar:\n"
-    "/start - botni ishga tushirish\n"
-    "/help - yordam\n"
-    "/ping - bot ishlayapti"
-)
-
-HELP_TEXT = (
-    "Yordam:\n"
-    "/start - botni ishga tushirish\n"
-    "/help - yordam\n"
-    "/ping - bot ishlayapti\n\n"
-    "Foydalanuvchi:\n"
-    "- YouTube, Instagram, TikTok, Pinterest havolasi yuboring.\n"
-    "- Qo'shiq nomini yozib izlang.\n"
-    "- Yuklangan videodagi qo'shiqni Shazam bilan toping."
-)
+router = Router(name="start")
+_config = load_config()
 
 
-@router.message(Command("start"))
-async def cmd_start(message: Message, state: FSMContext) -> None:
-    await state.clear()
-    await message.answer(START_TEXT, disable_web_page_preview=True)
+def _start_text(name: str) -> str:
+    return (
+        f"👋 Assalomu alaykum, <b>{esc(name)}</b>!\n\n"
+        "🎵 <b>Melody Music Station</b> — musiqa qidirish, media yuklash va Shazam boti.\n\n"
+        "Menga:\n"
+        "• qo'shiq nomi yoki ijrochi yuboring — ro'yxatdan tanlang;\n"
+        "• YouTube, Instagram, TikTok, Pinterest yoki Telegram Stories havolasini "
+        "yuboring — yuklab beraman;\n"
+        "• video, ovozli xabar yoki dumaloq video yuboring — qo'shiqni topaman.\n\n"
+        "Boshlash uchun qo'shiq nomini yozing 👇"
+    )
+
+
+@router.message(CommandStart())
+async def cmd_start(message: Message) -> None:
+    name = message.from_user.first_name if message.from_user else "do'stim"
+    markup = None
+    if message.from_user and message.from_user.id == _config.admin_id:
+        markup = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🛠 Admin panel", callback_data="adm:home")]
+            ]
+        )
+    await message.answer(_start_text(name), reply_markup=markup)
 
 
 @router.message(Command("help"))
-async def cmd_help(message: Message, state: FSMContext) -> None:
-    await state.clear()
-    await message.answer(HELP_TEXT, disable_web_page_preview=True)
-
-
-@router.message(Command("ping"))
-async def cmd_ping(message: Message, state: FSMContext) -> None:
-    await state.clear()
-    me = await bot.get_me()
-    await message.answer("Pong! @" + str(me.username))
+async def cmd_help(message: Message) -> None:
+    await message.answer(
+        "ℹ️ <b>Yordam</b>\n\n"
+        "🎵 <b>Musiqa qidirish:</b> qo'shiq nomi yoki ijrochi nomini yozing.\n"
+        "📥 <b>Media yuklash:</b> YouTube, Instagram, TikTok, Pinterest yoki "
+        "Telegram Stories havolasini yuboring.\n"
+        "🎤 <b>Shazam:</b> video, ovozli xabar, audio yoki dumaloq video yuboring.\n\n"
+        "Savollar bo'lsa, administratorga murojaat qiling."
+    )

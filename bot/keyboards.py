@@ -1,121 +1,227 @@
-"""Inline klaviatura yordamchilari."""
+from __future__ import annotations
+
+from collections.abc import Iterable
+
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from bot.constants import SEARCH_PAGE_SIZE
+from bot.models import SubscriptionChannel
 
-def music_keyboard(sid: str, page: int, pages: int) -> InlineKeyboardMarkup:
-    def btns(nums: list) -> list:
-        return [
-            [
-                InlineKeyboardButton(str(n), callback_data="m:s:" + sid + ":" + str(n))
-                for n in nums
-            ]
-        ]
 
-    keyboard: list = [
-        btns([1, 2, 3, 4, 5]),
-        btns([6, 7, 8, 9, 10]),
-        [
-            InlineKeyboardButton("\u2b05\ufe0f", callback_data="m:s:" + sid + ":p"),
-            InlineKeyboardButton("\u274c", callback_data="m:s:" + sid + ":x"),
-            InlineKeyboardButton("\u27a1\ufe0f", callback_data="m:s:" + sid + ":n"),
-        ],
+def music_page_keyboard(session_id: str, page: int, total_results: int) -> InlineKeyboardMarkup:
+    start = page * SEARCH_PAGE_SIZE
+    count = max(0, min(SEARCH_PAGE_SIZE, total_results - start))
+    rows: list[list[InlineKeyboardButton]] = []
+    first_row = [
+        InlineKeyboardButton(
+            text=str(local + 1),
+            callback_data=f"m:s:{session_id}:{page}:{local}",
+        )
+        for local in range(min(5, count))
     ]
-    return InlineKeyboardMarkup(inline_keyboard=keyboard)
+    if first_row:
+        rows.append(first_row)
+    second_row = [
+        InlineKeyboardButton(
+            text=str(local + 1),
+            callback_data=f"m:s:{session_id}:{page}:{local}",
+        )
+        for local in range(5, count)
+    ]
+    if second_row:
+        rows.append(second_row)
+    has_previous = page > 0
+    has_next = start + SEARCH_PAGE_SIZE < total_results
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="⬅️",
+                callback_data=f"m:p:{session_id}:{page - 1}" if has_previous else "m:n",
+            ),
+            InlineKeyboardButton(text="❌", callback_data=f"m:x:{session_id}"),
+            InlineKeyboardButton(
+                text="➡️",
+                callback_data=f"m:p:{session_id}:{page + 1}" if has_next else "m:n",
+            ),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def youtube_keyboard(sid: str) -> InlineKeyboardMarkup:
+def download_menu_keyboard(session_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    "\U0001F4F1 Video yuklash (720p HD) \U0001F4E5",
-                    callback_data="dl:y:" + sid + ":720",
+                    text="📱 Video yuklash (720p HD) 📥",
+                    callback_data=f"d:v:{session_id}:720",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    "\U0001F4F1 Video yuklash (360p) \U0001F4E5",
-                    callback_data="dl:y:" + sid + ":360",
+                    text="📱 Video yuklash (360p) 📥",
+                    callback_data=f"d:v:{session_id}:360",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    "\U0001F3B7 MP3 (Audio) yuklash",
-                    callback_data="dl:y:" + sid + ":mp3",
+                    text="🎧 MP3 (Audio) yuklash",
+                    callback_data=f"d:a:{session_id}",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    "\U0001F3B5 Qo'shiqni topish (Shazam)",
-                    callback_data="dl:y:" + sid + ":sh",
+                    text="🎵 Qo'shiqni topish (Shazam)",
+                    callback_data=f"d:s:{session_id}",
                 )
             ],
         ]
     )
 
 
-def media_actions_keyboard(file_id: str) -> InlineKeyboardMarkup:
+def video_actions_keyboard(session_id: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    "\U0001F3B5 Qo'shiqni topish (Shazam)",
-                    callback_data="sh:" + file_id,
-                ),
+                    text="🎵 Qo'shiqni topish (Shazam)",
+                    callback_data=f"v:s:{session_id}",
+                )
+            ],
+            [
                 InlineKeyboardButton(
-                    "\U0001F3B7 Videodagi ovoz (MP3)",
-                    callback_data="aud:" + file_id,
-                ),
+                    text="🎧 Videodagi ovoz (MP3)",
+                    callback_data=f"v:a:{session_id}",
+                )
+            ],
+        ]
+    )
+
+
+def admin_panel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📊 Statistika", callback_data="adm:stats")],
+            [InlineKeyboardButton(text="📢 Hammaga xabar (Rassilka)", callback_data="adm:bc")],
+            [InlineKeyboardButton(text="🔐 Majburiy obunalar", callback_data="adm:subs")],
+            [InlineKeyboardButton(text="📌 Reklama imzosi", callback_data="adm:sign")],
+            [InlineKeyboardButton(text="🍪 Cookies.txt yangilash", callback_data="adm:cookies")],
+            [InlineKeyboardButton(text="💾 Baza zahirasi (Backup)", callback_data="adm:backup")],
+        ]
+    )
+
+
+def back_to_admin_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home")]
+        ]
+    )
+
+
+def broadcast_type_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📄 Nusxa qilib yuborish (copy)",
+                    callback_data="adm:bc:copy",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🔁 Forward qilib yuborish",
+                    callback_data="adm:bc:fwd",
+                )
+            ],
+            [InlineKeyboardButton(text="❌ Bekor qilish", callback_data="adm:bc:cancel")],
+        ]
+    )
+
+
+def broadcast_buttons_prompt_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="⏭ Tugmasiz davom etish",
+                    callback_data="adm:bc:nobtn",
+                )
+            ],
+            [InlineKeyboardButton(text="❌ Bekor qilish", callback_data="adm:bc:cancel")],
+        ]
+    )
+
+
+def broadcast_preview_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Yuborish", callback_data="adm:bc:go")],
+            [InlineKeyboardButton(text="❌ Bekor qilish", callback_data="adm:bc:cancel")],
+        ]
+    )
+
+
+def subscription_manage_keyboard(channels: Iterable[SubscriptionChannel]) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for channel in channels:
+        icon = "📢" if channel.kind == "telegram" else "🔗"
+        label = f"🗑 {icon} {channel.title}"[:64]
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=label,
+                    callback_data=f"adm:sub:del:{channel.id}",
+                )
             ]
-        ]
-    )
+        )
+    rows.append([InlineKeyboardButton(text="➕ Kanal qo'shish", callback_data="adm:sub:add")])
+    rows.append([InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def admin_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton("\U0001F4CA Statistika", callback_data="adm:stats")],
-            [
-                InlineKeyboardButton(
-                    "\U0001F4E2 Reklama / Xabar", callback_data="adm:ad"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    "\U0001F510 Majburiy kanallar", callback_data="adm:ch"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    "\U0001F4CC Reklama imzosi", callback_data="adm:cap"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    "\U0001F36E Cookies.txt", callback_data="adm:ck"
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    "\U0001F4BE Baza backup", callback_data="adm:bk"
-                )
-            ],
-        ]
-    )
-
-
-def admin_channels_keyboard() -> InlineKeyboardMarkup:
+def subscription_type_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    "\u2795 Kanal qo'shish", callback_data="adm:chadd"
+                    text="📢 Telegram kanal (tekshiruvli)",
+                    callback_data="adm:sub:add:tg",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    "\U0001F4CB Kanallar ro'yxati", callback_data="adm:chlist"
+                    text="🔗 Havolali homiy tugma (tekshiruvsiz)",
+                    callback_data="adm:sub:add:link",
                 )
             ],
+            [InlineKeyboardButton(text="❌ Bekor qilish", callback_data="adm:subs")],
+        ]
+    )
+
+
+def signature_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✏️ O'rnatish", callback_data="adm:sign:set")],
+            [InlineKeyboardButton(text="🗑 O'chirish", callback_data="adm:sign:clear")],
+            [InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home")],
+        ]
+    )
+
+
+def cookies_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📤 Yangilash", callback_data="adm:cookies:up")],
+            [InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home")],
+        ]
+    )
+
+
+def cancel_to_admin_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="❌ Bekor qilish", callback_data="adm:home")]
         ]
     )

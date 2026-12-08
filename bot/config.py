@@ -1,35 +1,82 @@
+from __future__ import annotations
+
+import hashlib
 import os
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
 
-from dotenv import dotenv_values
+from dotenv import load_dotenv
 
-_env_values = dotenv_values(".env")
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-BOT_TOKEN = _env_values.get("BOT_TOKEN") or os.getenv("BOT_TOKEN") or ""
-ADMIN_ID = int(_env_values.get("ADMIN_ID") or os.getenv("ADMIN_ID") or 0)
-PORT = int(_env_values.get("PORT") or os.getenv("PORT") or 10000)
-DATABASE_URL = _env_values.get("DATABASE_URL") or os.getenv("DATABASE_URL") or "sqlite+aiosqlite:///./data/bot.db"
 
-_webhook_base = os.getenv("WEBHOOK_URL") or os.getenv("RENDER_EXTERNAL_URL") or ""
-WEBHOOK_URL = _webhook_base.rstrip("/") if _webhook_base else ""
-WEBHOOK_SECRET = _env_values.get("WEBHOOK_SECRET") or os.getenv("WEBHOOK_SECRET") or ""
+@dataclass(frozen=True)
+class Config:
+    bot_token: str
+    admin_id: int
+    port: int
+    database_url: str
+    webhook_base_url: str | None
+    webhook_secret: str
+    project_root: Path
+    data_dir: Path
+    cookies_path: Path
 
-if DATABASE_URL.startswith("postgres://") or DATABASE_URL.startswith("postgresql://"):
-    DATABASE_URL = DATABASE_URL.replace("postgres://", "postgresql+asyncpg://", 1).replace(
-        "postgresql://", "postgresql+asyncpg://", 1
+    @property
+    def webhook_path(self) -> str:
+        return "/webhook"
+
+    @property
+    def webhook_url(self) -> str | None:
+        if not self.webhook_base_url:
+            return None
+        return f"{self.webhook_base_url.rstrip('/')}{self.webhook_path}"
+
+
+def _clean(value: str | None) -> str:
+    return (value or "").strip()
+
+
+@lru_cache(maxsize=1)
+def load_config() -> Config:
+    load_dotenv(PROJECT_ROOT / ".env", override=False)
+
+    bot_token = _clean(os.getenv("BOT_TOKEN"))
+    if not bot_token or ":" not in bot_token:
+        raise RuntimeError("BOT_TOKEN is missing or invalid. Set it in the environment or .env file.")
+
+    raw_admin = _clean(os.getenv("ADMIN_ID"))
+    if not raw_admin.isdigit():
+        raise RuntimeError("ADMIN_ID must be a numeric Telegram user id.")
+    admin_id = int(raw_admin)
+
+    raw_port = _clean(os.getenv("PORT")) or "10000"
+    try:
+        port = int(raw_port)
+    except ValueError as exc:
+        raise RuntimeError("PORT must be an integer.") from exc
+
+    database_url = _clean(os.getenv("DATABASE_URL")) or "sqlite+aiosqlite:///./data/bot.db"
+
+    webhook_base = _clean(os.getenv("WEBHOOK_URL")) or _clean(os.getenv("RENDER_EXTERNAL_URL"))
+    webhook_base = webhook_base.rstrip("/") or None
+
+    webhook_secret = _clean(os.getenv("WEBHOOK_SECRET"))
+    if not webhook_secret:
+        webhook_secret = hashlib.sha256(bot_token.encode("utf-8")).hexdigest()[:32]
+
+    data_dir = PROJECT_ROOT / "data"
+    cookies_path = PROJECT_ROOT / "cookies.txt"
+
+    return Config(
+        bot_token=bot_token,
+        admin_id=admin_id,
+        port=port,
+        database_url=database_url,
+        webhook_base_url=webhook_base,
+        webhook_secret=webhook_secret,
+        project_root=PROJECT_ROOT,
+        data_dir=data_dir,
+        cookies_path=cookies_path,
     )
-
-YT_COOKIES_PATH = os.getenv("YT_COOKIES_PATH") or "cookies.txt"
-
-DOWNLOAD_DIR = os.getenv("DOWNLOAD_DIR") or "downloads"
-
-
-def get_webhook_full_url() -> str:
-    if WEBHOOK_URL:
-        return WEBHOOK_URL + "/webhook"
-    render_external = os.getenv("RENDER_EXTERNAL_URL") or ""
-    if render_external:
-        return render_external.rstrip("/") + "/webhook"
-    if os.getenv("RENDER"):
-        render_service_name = os.getenv("RENDER_SERVICE_NAME") or "telegram-media-bot"
-        return "https://" + render_service_name + ".onrender.com/webhook"
-    return ""

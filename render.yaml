@@ -1,15 +1,19 @@
 services:
   - type: web
-    name: telegram-media-bot
+    name: melody-music-station-bot
     runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
     plan: free
+    region: frankfurt
     healthCheckPath: /health
+    autoDeploy: true
     envVars:
       - key: BOT_TOKEN
         sync: false
       - key: ADMIN_ID
         sync: false
       - key: DATABASE_URL
-        sync: false
+        value: sqlite+aiosqlite:///./data/bot.db
       - key: PORT
         value: 10000

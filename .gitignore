@@ -1,12 +1,46 @@
+# Secrets and environment
 .env
-.env.local
+.env.*
+!.env.example
+
+# Databases
 *.db
-*.db-*
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
 data/
+database/
+
+# Downloads and cookies
 downloads/
 cookies.txt
+cookies.txt.new
+*.cookies
+
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
+*.pyo
+*.pyd
 .pytest_cache/
-bot.db
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+build/
+dist/
+*.egg-info/
+
+# OS / editors
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Logs and temp
 *.log
+*.tmp
+*.zip

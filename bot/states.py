@@ -1,19 +1,18 @@
 from aiogram.fsm.state import State, StatesGroup
 
 
-class MusicStates(StatesGroup):
-    SEARCH: State = State()
-    RESULTS: State = State()
+class BroadcastStates(StatesGroup):
+    waiting_message = State()
+    waiting_buttons = State()
+    preview = State()
 
 
-class MediaStates(StatesGroup):
-    DL: State = State()
-    MEDIA: State = State()
+class SubscriptionStates(StatesGroup):
+    waiting_chat = State()
+    waiting_link = State()
+    waiting_link_button = State()
 
 
-class AdminStates(StatesGroup):
-    AD: State = State()
-    AD_CONFIRM: State = State()
-    CHAN: State = State()
-    COOKIES: State = State()
-    CAPTION: State = State()
+class SettingsStates(StatesGroup):
+    waiting_signature = State()
+    waiting_cookies = State()

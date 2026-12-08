@@ -1,71 +1,102 @@
-from aiogram import Bot
-from aiogram.dispatcher.middlewares.base import BaseMiddleware
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from __future__ import annotations
 
-from bot import config, database as db
+import time
+from collections.abc import Awaitable, Callable
+from typing import Any
 
+from aiogram import BaseMiddleware, Bot
+from aiogram.types import CallbackQuery, Message, TelegramObject
 
-async def is_subscribed(bot: Bot, user_id) -> bool:
-    async with db.AsyncSessionLocal() as session:
-        user = await db.get_user(session, user_id)
-        channels = await db.get_all_channels(session)
-    if user is None or not user.is_active:
-        return False
-    for channel in channels:
-        if channel.is_active and channel.type == "telegram":
-            try:
-                member = await bot.get_chat_member(chat_id=channel.chat_id, user_id=user_id)
-            except Exception:
-                return False
-            status = getattr(member, "status", None)
-            if status not in ("member", "creator", "administrator"):
-                return False
-    return True
+from bot.config import load_config
+from bot.database import get_channels
+from bot.services.subscriptions import (
+    get_missing_channels,
+    subscription_keyboard,
+    subscription_text,
+)
+from bot.utils import safe_edit_text
 
-
-async def send_subscription_prompt(bot: Bot, user_id) -> None:
-    try:
-        async with db.AsyncSessionLocal() as session:
-            channels = await db.get_all_channels(session)
-        buttons = []
-        for channel in channels:
-            if channel.is_active and channel.type == "telegram" and channel.invite_link:
-                buttons.append(
-                    [
-                        InlineKeyboardButton(
-                            text=channel.title, url=channel.invite_link
-                        )
-                    ]
-                )
-        if not buttons:
-            return
-        buttons.append(
-            [
-                InlineKeyboardButton(
-                    text="\u2705 Obunani tekshirish", callback_data="sub:check"
-                )
-            ]
-        )
-        await bot.send_message(
-            chat_id=user_id,
-            text="\U0001F510 Botdan foydalanish uchun quyidagi kanalarga a'zosingiz kerak.",
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
-        )
-    except Exception:
-        pass
+_config = load_config()
 
 
 class SubscriptionMiddleware(BaseMiddleware):
-    async def __call__(self, handler, event, data):
-        bot = data.get("bot")
-        if isinstance(event, Update) and event.message is not None:
-            message = event.message
-            text = message.text or ""
-            if not text.startswith("/"):
-                user_id = message.from_user.id if message.from_user else None
-                if user_id is not None and user_id != config.ADMIN_ID:
-                    allowed = await is_subscribed(bot, user_id)
-                    if not allowed:
-                        await send_subscription_prompt(bot, user_id)
-                        return None
-        return await handler(event, **data)
+    def __init__(self) -> None:
+        self._last_prompt: dict[int, float] = {}
+
+    async def __call__(
+        self,
+        handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+        event: TelegramObject,
+        data: dict[str, Any],
+    ) -> Any:
+        user = data.get("event_from_user")
+        bot: Bot | None = data.get("bot")
+        if user is None or bot is None or user.id == _config.admin_id:
+            return await handler(event, data)
+
+        if isinstance(event, CallbackQuery) and event.data == "sub:check":
+            return await self._handle_check(bot, event)
+
+        channels = await get_channels()
+        if not channels:
+            return await handler(event, data)
+
+        missing = await get_missing_channels(bot, user.id, channels)
+        if not missing:
+            return await handler(event, data)
+
+        if isinstance(event, CallbackQuery):
+            await event.answer("❗️ Avval kanallarga obuna bo'ling.", show_alert=True)
+            await self._send_prompt(bot, event.message.chat.id if event.message else None)
+            return None
+
+        if isinstance(event, Message):
+            now = time.monotonic()
+            if len(self._last_prompt) > 10000:
+                cutoff = now - 300
+                self._last_prompt = {
+                    uid: ts for uid, ts in self._last_prompt.items() if ts >= cutoff
+                }
+            last = self._last_prompt.get(user.id, 0.0)
+            if now - last >= 5:
+                self._last_prompt[user.id] = now
+                await self._send_prompt(bot, event.chat.id)
+        return None
+
+    async def _send_prompt(self, bot: Bot, chat_id: int | None) -> None:
+        if chat_id is None:
+            return
+        channels = await get_channels()
+        try:
+            await bot.send_message(
+                chat_id,
+                subscription_text(),
+                reply_markup=subscription_keyboard(channels),
+            )
+        except Exception:
+            pass
+
+    async def _handle_check(self, bot: Bot, callback: CallbackQuery) -> None:
+        channels = await get_channels()
+        if not channels:
+            await callback.answer("✅ Tekshirish uchun kanallar yo'q.")
+            return
+        missing = await get_missing_channels(
+            bot, callback.from_user.id, channels, force=True
+        )
+        if missing:
+            await callback.answer("❗️ Hali obuna bo'lmagan kanallar bor.", show_alert=True)
+            if callback.message is not None:
+                try:
+                    await callback.message.edit_text(
+                        subscription_text(),
+                        reply_markup=subscription_keyboard(channels),
+                    )
+                except Exception:
+                    pass
+            return
+        await callback.answer("✅ Obuna tasdiqlandi!")
+        await safe_edit_text(
+            callback.message,
+            "✅ <b>Obuna tasdiqlandi.</b>\n\nEndi botdan bemalol foydalanishingiz mumkin.",
+        )

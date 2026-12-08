@@ -1,1 +1,3 @@
-"""Telegram Media Downloader + Shazam + Music Search boti."""
+"""Melody Music Station Telegram bot."""
+
+__version__ = "1.0.0"

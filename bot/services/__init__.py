@@ -1,1 +1,1 @@
-"""Xizmatlar."""
+"""Service layer for the bot."""
