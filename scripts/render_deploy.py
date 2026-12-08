@@ -61,7 +61,7 @@ async def main() -> int:
         print("Render Dashboard -> Account Settings -> API Keys orqali kalit yarating va qayta yuboring.")
         return 2
     repo = _git_remote()
-    branch = os.getenv("RENDER_BRANCH", "main").strip() or "main"
+    branch = os.getenv("RENDER_BRANCH", "master").strip() or "master"
     headers = {"Authorization": f"Bearer {api_key}", "Accept": "application/json"}
     timeout = aiohttp.ClientTimeout(total=60)
 
