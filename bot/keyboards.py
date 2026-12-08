@@ -2,10 +2,15 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+)
 
-from bot.constants import SEARCH_PAGE_SIZE
-from bot.models import SubscriptionChannel
+from bot.constants import ADMIN_TEXT_AUTO_OFF, ADMIN_TEXT_AUTO_ON, SEARCH_PAGE_SIZE
+from bot.models import Channel, KnownChat
 
 
 def music_page_keyboard(session_id: str, page: int, total_results: int) -> InlineKeyboardMarkup:
@@ -15,7 +20,7 @@ def music_page_keyboard(session_id: str, page: int, total_results: int) -> Inlin
     first_row = [
         InlineKeyboardButton(
             text=str(local + 1),
-            callback_data=f"m:s:{session_id}:{page}:{local}",
+            callback_data=f"m:s:{session_id}:{local + 1}",
         )
         for local in range(min(5, count))
     ]
@@ -24,7 +29,7 @@ def music_page_keyboard(session_id: str, page: int, total_results: int) -> Inlin
     second_row = [
         InlineKeyboardButton(
             text=str(local + 1),
-            callback_data=f"m:s:{session_id}:{page}:{local}",
+            callback_data=f"m:s:{session_id}:{local + 1}",
         )
         for local in range(5, count)
     ]
@@ -98,13 +103,32 @@ def video_actions_keyboard(session_id: str) -> InlineKeyboardMarkup:
     )
 
 
+def admin_reply_keyboard(auto_on: bool = False) -> ReplyKeyboardMarkup:
+    auto_text = ADMIN_TEXT_AUTO_ON if auto_on else ADMIN_TEXT_AUTO_OFF
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [
+                KeyboardButton(text="📢 Hammaga xabar"),
+                KeyboardButton(text=auto_text),
+            ],
+            [
+                KeyboardButton(text="⚙️ Admin Panel"),
+                KeyboardButton(text="📊 Statistika"),
+            ],
+        ],
+        resize_keyboard=True,
+        one_time_keyboard=False,
+    )
+
+
 def admin_panel_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="📊 Statistika", callback_data="adm:stats")],
             [InlineKeyboardButton(text="📢 Hammaga xabar (Rassilka)", callback_data="adm:bc")],
-            [InlineKeyboardButton(text="🔐 Majburiy obunalar", callback_data="adm:subs")],
-            [InlineKeyboardButton(text="📌 Reklama imzosi", callback_data="adm:sign")],
+            [InlineKeyboardButton(text="🔐 Majburiy obuna", callback_data="adm:subs")],
+            [InlineKeyboardButton(text="⏰ Soatlik reklama", callback_data="adm:promo")],
+            [InlineKeyboardButton(text="📌 Reklama imzosi (Caption)", callback_data="adm:sign")],
             [InlineKeyboardButton(text="🍪 Cookies.txt yangilash", callback_data="adm:cookies")],
             [InlineKeyboardButton(text="💾 Baza zahirasi (Backup)", callback_data="adm:backup")],
         ]
@@ -162,11 +186,26 @@ def broadcast_preview_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def subscription_manage_keyboard(channels: Iterable[SubscriptionChannel]) -> InlineKeyboardMarkup:
+def promo_keyboard(enabled: bool) -> InlineKeyboardMarkup:
+    toggle_text = "🔴 Soatlik reklama: ON" if enabled else "🟢 Soatlik reklama: OFF"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=toggle_text, callback_data="adm:promo:toggle")],
+            [InlineKeyboardButton(text="🧪 Hozir sinab yuborish", callback_data="adm:promo:test")],
+            [InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home")],
+        ]
+    )
+
+
+def subscription_manage_keyboard(
+    channels: Iterable[Channel],
+    known_chats: Iterable[KnownChat] | None = None,
+    already_added_chat_ids: set[str] | None = None,
+) -> InlineKeyboardMarkup:
+    added = already_added_chat_ids or set()
     rows: list[list[InlineKeyboardButton]] = []
     for channel in channels:
-        icon = "📢" if channel.kind == "telegram" else "🔗"
-        label = f"🗑 {icon} {channel.title}"[:64]
+        label = f"🗑 {channel.title}"[:64]
         rows.append(
             [
                 InlineKeyboardButton(
@@ -175,7 +214,21 @@ def subscription_manage_keyboard(channels: Iterable[SubscriptionChannel]) -> Inl
                 )
             ]
         )
-    rows.append([InlineKeyboardButton(text="➕ Kanal qo'shish", callback_data="adm:sub:add")])
+    if known_chats:
+        for known in known_chats:
+            if known.chat_id in added:
+                continue
+            label = f"➕ {known.title}"[:64]
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=label,
+                        callback_data=f"adm:known:add:{known.chat_id}",
+                    )
+                ]
+            )
+    rows.append([InlineKeyboardButton(text="➕ Kanal / Guruh qo'shish", callback_data="adm:sub:add:tg")])
+    rows.append([InlineKeyboardButton(text="➕ Link qo'shish", callback_data="adm:sub:add:link")])
     rows.append([InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -185,7 +238,7 @@ def subscription_type_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="📢 Telegram kanal (tekshiruvli)",
+                    text="📢 Telegram kanal/guruh (tekshiruvli)",
                     callback_data="adm:sub:add:tg",
                 )
             ],
@@ -223,5 +276,13 @@ def cancel_to_admin_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="❌ Bekor qilish", callback_data="adm:home")]
+        ]
+    )
+
+
+def promo_test_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📩 Murojaat qilish", url="https://t.me/THE_VENOX")]
         ]
     )

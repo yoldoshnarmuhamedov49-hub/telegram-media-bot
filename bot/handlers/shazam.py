@@ -8,8 +8,8 @@ from aiogram import Bot, F, Router
 from aiogram.filters import StateFilter
 from aiogram.types import Message
 
-from bot.constants import MAX_BOT_DOWNLOAD, STAT_SHAZAM
-from bot.database import increment_stat
+from bot.constants import MAX_BOT_DOWNLOAD
+from bot.database import record_download
 from bot.services import downloader, shazam
 from bot.services.music_ui import send_music_results
 from bot.utils import esc, safe_delete
@@ -33,7 +33,7 @@ MEDIA_FILTER = (
 )
 
 
-@router.message(StateFilter(None), MEDIA_FILTER)
+@router.message(StateFilter(None), F.chat.type == "private", MEDIA_FILTER)
 async def shazam_media(message: Message, bot: Bot) -> None:
     media = (
         message.video
@@ -58,20 +58,19 @@ async def shazam_media(message: Message, bot: Bot) -> None:
             source = Path(directory) / "source.bin"
             await bot.download(media, destination=source)
             recognized = await shazam.recognize_file(source, directory)
-            await increment_stat(STAT_SHAZAM)
+            await record_download("shazam")
             if not recognized:
                 await message.answer(
                     "❌ Qo'shiq aniqlanmadi. Boshqa video yoki audio bilan urinib ko'ring."
                 )
                 return
-            query = f"{recognized['title']} {recognized.get('artist') or ''}".strip()
-            results = await downloader.search(query)
-            if not results and recognized.get("artist"):
-                results = await downloader.search(str(recognized["title"]))
+            query = f"{recognized.get('artist') or ''} {recognized.get('title') or ''}".strip()
+            results = await downloader.search_music(query)
+            if not results and recognized.get("title"):
+                results = await downloader.search_music(str(recognized["title"]))
             if not results:
                 await message.answer(
-                    f"🎵 <b>Topildi:</b> {esc(recognized['title'])} — "
-                    f"{esc(recognized.get('artist') or '')}\n\n"
+                    f"🎵 <b>Topildi:</b> {esc(recognized.get('artist') or '')} - {esc(recognized.get('title') or '')}\n\n"
                     "❌ Musiqa ro'yxatini shakllantirib bo'lmadi."
                 )
                 return

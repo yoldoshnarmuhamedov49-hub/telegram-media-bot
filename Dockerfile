@@ -2,6 +2,8 @@ FROM python:3.11-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUTF8=1 \
+    PYTHONIOENCODING=utf-8 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     DENO_NO_UPDATE_CHECK=1
@@ -12,6 +14,7 @@ ARG TARGETARCH
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ffmpeg \
+        nodejs \
         ca-certificates \
         curl \
         unzip \
@@ -32,6 +35,7 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --upgrade pip \
     && pip install -r requirements.txt
+RUN pip install --no-cache-dir -U yt-dlp curl_cffi ytmusicapi
 
 RUN useradd --create-home --uid 1000 botuser
 

@@ -64,8 +64,11 @@ async def main() -> int:
         "users",
         "audio_cache",
         "media_cache",
-        "subscription_channels",
-        "settings",
+        "channels",
+        "known_chats",
+        "chat_join_requests",
+        "bot_settings",
+        "download_stats",
         "sessions",
     }
     missing_tables = expected - set(tables)

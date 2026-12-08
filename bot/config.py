@@ -59,7 +59,7 @@ def load_config() -> Config:
 
     database_url = _clean(os.getenv("DATABASE_URL")) or "sqlite+aiosqlite:///./data/bot.db"
 
-    webhook_base = _clean(os.getenv("WEBHOOK_URL")) or _clean(os.getenv("RENDER_EXTERNAL_URL"))
+    webhook_base = _clean(os.getenv("RENDER_EXTERNAL_URL")) or _clean(os.getenv("WEBHOOK_URL"))
     webhook_base = webhook_base.rstrip("/") or None
 
     webhook_secret = _clean(os.getenv("WEBHOOK_SECRET"))

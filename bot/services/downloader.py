@@ -1,24 +1,24 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
 import re
 import shutil
 import subprocess
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
 import aiohttp
 from yt_dlp import YoutubeDL
-from yt_dlp.utils import DownloadError
 
 from bot.config import load_config
 from bot.constants import (
     AUDIO_EXTENSIONS,
     IMAGE_EXTENSIONS,
-    MAX_TRACK_DURATION,
     MAX_UPLOAD_SIZE,
-    MIN_TRACK_DURATION,
     SEARCH_LIMIT,
     VIDEO_EXTENSIONS,
 )
@@ -42,7 +42,9 @@ class FileTooLargeError(MediaDownloadError):
     pass
 
 
-def _base_opts() -> dict[str, Any]:
+def _base_opts(youtube: bool = False, impersonate: bool | None = None) -> dict[str, Any]:
+    if impersonate is None:
+        impersonate = youtube
     options: dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
@@ -64,17 +66,22 @@ def _base_opts() -> dict[str, Any]:
     }
     if _config.cookies_path.exists() and _config.cookies_path.stat().st_size > 0:
         options["cookiefile"] = str(_config.cookies_path)
-    try:
-        import curl_cffi  # noqa: F401
-        from yt_dlp.networking.impersonate import ImpersonateTarget
+    if impersonate:
+        try:
+            import curl_cffi  # noqa: F401
+            from yt_dlp.networking.impersonate import ImpersonateTarget
 
-        options["impersonate"] = ImpersonateTarget(client="chrome")
-    except Exception as exc:
-        logger.debug("Impersonation unavailable: %s", exc)
+            options["impersonate"] = ImpersonateTarget(client="chrome")
+        except Exception as exc:
+            logger.debug("Impersonation unavailable: %s", exc)
     if shutil.which("deno"):
         options["js_runtimes"] = {"deno": {}}
     elif shutil.which("node"):
         options["js_runtimes"] = {"node": {}}
+    if youtube:
+        options["extractor_args"] = {
+            "youtube": {"player_client": ["android_vr", "ios", "tv_embedded"]}
+        }
     return options
 
 
@@ -94,76 +101,289 @@ def _best_thumbnail(entry: dict[str, Any]) -> str | None:
 def _clean_uploader(value: str | None) -> str:
     if not value:
         return ""
-    cleaned = value.strip()
+    cleaned = str(value).strip()
     cleaned = cleaned.removesuffix(" - Topic")
     return cleaned
 
 
-def _search_sync(query: str, limit: int) -> list[dict[str, Any]]:
-    options = _base_opts()
+def _duration_int(value: Any) -> int:
+    try:
+        return int(float(value or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _result_key(result: dict[str, Any]) -> str:
+    source = str(result.get("source") or "")
+    rid = str(result.get("id") or "")
+    if rid:
+        return f"{source}:{rid}".lower()
+    title = str(result.get("title") or "").strip().lower()
+    performer = str(result.get("performer") or result.get("artist") or "").strip().lower()
+    return f"{title}|{performer}"
+
+
+def _search_soundcloud_sync(query: str) -> list[dict[str, Any]]:
+    options = _base_opts(youtube=False, impersonate=False)
     options.update(
         {
             "extract_flat": "in_playlist",
+            "quiet": True,
+            "no_warnings": True,
             "skip_download": True,
-            "playlistend": limit,
+            "playlistend": 25,
         }
     )
     with YoutubeDL(options) as ydl:
-        info = ydl.extract_info(f"ytsearch{limit}:{query}", download=False)
+        info = ydl.extract_info(f"scsearch25:{query}", download=False)
     if not info:
         return []
-    entries = info.get("entries") or []
     results: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for entry in entries:
+    for entry in info.get("entries") or []:
         if not entry:
             continue
-        duration = entry.get("duration")
         try:
-            duration_int = int(float(duration)) if duration is not None else None
+            dur = int(float(entry.get("duration") or 0))
         except (TypeError, ValueError):
-            duration_int = None
-        if duration_int is None or duration_int < MIN_TRACK_DURATION:
+            dur = 0
+        if dur == 30:
             continue
-        if duration_int > MAX_TRACK_DURATION:
+        if not (dur == 0 or 31 <= dur <= 1800):
             continue
-        video_id = entry.get("id")
-        if not video_id:
-            webpage = entry.get("webpage_url") or entry.get("url") or ""
-            match = re.search(r"(?:v=|youtu\.be/)([A-Za-z0-9_-]{6,})", webpage)
-            video_id = match.group(1) if match else webpage
-        if not video_id or video_id in seen:
+        webpage_url = entry.get("webpage_url") or entry.get("url") or ""
+        if not webpage_url:
             continue
-        seen.add(str(video_id))
-        title = entry.get("title") or "Noma'lum"
-        performer = _clean_uploader(
-            entry.get("uploader") or entry.get("channel") or entry.get("creator") or ""
-        )
-        webpage_url = entry.get("webpage_url") or entry.get("url")
-        if not webpage_url and video_id:
-            webpage_url = f"https://www.youtube.com/watch?v={video_id}"
+        raw_id = str(entry.get("id") or hashlib.sha256(webpage_url.encode("utf-8")).hexdigest()[:16])
+        performer = _clean_uploader(entry.get("uploader") or entry.get("channel") or entry.get("creator") or "")
         results.append(
             {
-                "id": str(video_id),
-                "title": str(title),
+                "id": f"sc:{raw_id}",
+                "title": str(entry.get("title") or "Noma'lum"),
                 "performer": performer,
-                "duration": duration_int,
+                "artist": performer,
+                "duration": dur,
                 "url": webpage_url,
+                "webpage_url": webpage_url,
+                "direct_url": None,
                 "thumbnail": _best_thumbnail(entry),
+                "source": "soundcloud",
             }
         )
     return results
 
 
-async def search(query: str, limit: int = SEARCH_LIMIT) -> list[dict[str, Any]]:
+def _search_youtube_music_sync(query: str) -> list[dict[str, Any]]:
+    from ytmusicapi import YTMusic
+
+    raw = YTMusic().search(query, filter="songs", limit=20)
+    songs: list[Any] = []
+    if isinstance(raw, dict):
+        for value in raw.values():
+            if isinstance(value, list):
+                songs.extend(value)
+    elif isinstance(raw, list):
+        songs = raw
+    results: list[dict[str, Any]] = []
+    for item in songs:
+        if not isinstance(item, dict):
+            continue
+        video_id = str(item.get("videoId") or item.get("video_id") or "")
+        title = str(item.get("title") or "")
+        if not title:
+            continue
+        artists_raw = item.get("artists") or []
+        artist_names: list[str] = []
+        if isinstance(artists_raw, list):
+            for artist in artists_raw:
+                if isinstance(artist, dict):
+                    name = str(artist.get("name") or artist.get("title") or "").strip()
+                else:
+                    name = str(artist or "").strip()
+                if name:
+                    artist_names.append(name)
+        performer = ", ".join(artist_names)
+        duration = _duration_int(item.get("duration_seconds") or item.get("duration") or 0)
+        url = f"https://www.youtube.com/watch?v={video_id}" if video_id else ""
+        thumbnails = item.get("thumbnails") or []
+        thumbnail = None
+        if isinstance(thumbnails, list) and thumbnails:
+            last_thumb = thumbnails[-1]
+            if isinstance(last_thumb, dict):
+                thumbnail = last_thumb.get("url")
+        results.append(
+            {
+                "id": f"yt:{video_id}" if video_id else f"yt:{hashlib.sha256((title + performer).encode('utf-8')).hexdigest()[:16]}",
+                "title": title,
+                "performer": performer,
+                "artist": performer,
+                "duration": duration,
+                "url": url,
+                "webpage_url": url,
+                "direct_url": None,
+                "thumbnail": thumbnail,
+                "source": "youtube",
+            }
+        )
+    return results
+
+
+def _parse_hitmotop_duration(text: str | None) -> int:
+    if not text:
+        return 0
+    match = re.search(r"(\d+):(\d{2})(?::(\d{2}))?", text.strip())
+    if not match:
+        return 0
+    if match.group(3):
+        return int(match.group(1)) * 3600 + int(match.group(2)) * 60 + int(match.group(3))
+    return int(match.group(1)) * 60 + int(match.group(2))
+
+
+def _parse_hitmotop_html(html_text: str) -> list[dict[str, Any]]:
+    from bs4 import BeautifulSoup
+
+    soup = BeautifulSoup(html_text, "lxml")
+    results: list[dict[str, Any]] = []
+    items = soup.select("li.tracks__item")
+    if not items:
+        items = soup.select("[data-musmeta]")
+    for item in items:
+        meta_raw = item.get("data-musmeta")
+        holder = item
+        if not meta_raw:
+            child = item.find(attrs={"data-musmeta": True})
+            if child is not None:
+                meta_raw = child.get("data-musmeta")
+                holder = child
+        meta: dict[str, Any] = {}
+        if meta_raw:
+            try:
+                parsed = json.loads(str(meta_raw))
+                if isinstance(parsed, dict):
+                    meta = parsed
+            except Exception:
+                meta = {}
+        artist = str(meta.get("artist") or meta.get("performer") or meta.get("author") or "")
+        title = str(meta.get("title") or meta.get("name") or "")
+        direct_url = ""
+        for key in ("url", "mp3", "link", "file", "audio"):
+            value = meta.get(key)
+            if value:
+                direct_url = str(value)
+                break
+        if not artist:
+            node = item.select_one(".track__artist") or holder.select_one(".track__artist")
+            if node:
+                artist = node.get_text(" ", strip=True)
+        if not title:
+            node = item.select_one(".track__title") or holder.select_one(".track__title")
+            if node:
+                title = node.get_text(" ", strip=True)
+        if not direct_url:
+            for anchor in item.find_all("a", href=True):
+                href = str(anchor.get("href") or "")
+                if ".mp3" in href.lower():
+                    direct_url = href
+                    break
+        if direct_url.startswith("/"):
+            direct_url = "https://rus.hitmotop.com" + direct_url
+        duration = _duration_int(meta.get("duration") or meta.get("length") or 0)
+        if not duration:
+            time_node = item.select_one(".track__fulltime") or holder.select_one(".track__fulltime")
+            if time_node:
+                duration = _parse_hitmotop_duration(time_node.get_text(" ", strip=True))
+        if not title:
+            continue
+        track_key_source = f"{artist} {title} {direct_url}"
+        results.append(
+            {
+                "id": "hm:" + hashlib.sha256(track_key_source.encode("utf-8")).hexdigest()[:16],
+                "title": title,
+                "performer": artist,
+                "artist": artist,
+                "duration": duration,
+                "url": direct_url or "https://rus.hitmotop.com/search?q=" + urllib.parse.quote(title),
+                "webpage_url": direct_url,
+                "direct_url": direct_url or None,
+                "thumbnail": None,
+                "source": "hitmotop",
+            }
+        )
+    return results
+
+
+async def _fetch_hitmotop_html(query: str) -> str:
+    url = "https://rus.hitmotop.com/search?q=" + urllib.parse.quote(query)
     try:
-        return await asyncio.to_thread(_search_sync, query, limit)
-    except DownloadError as exc:
-        logger.warning("Search failed: %s", exc)
-        return []
+        from curl_cffi.requests import AsyncSession
+
+        async with AsyncSession(impersonate="chrome", timeout=8) as session:
+            response = await session.get(url)
+            text = getattr(response, "text", "")
+            if isinstance(text, str) and text:
+                return text
+            content = getattr(response, "content", b"")
+            if isinstance(content, bytes):
+                return content.decode("utf-8", errors="ignore")
+            return str(content or "")
     except Exception as exc:
-        logger.exception("Unexpected search error: %s", exc)
+        logger.debug("Hitmotop curl_cffi failed, falling back to aiohttp: %s", exc)
+    headers = {"User-Agent": USER_AGENT, "Accept-Language": "ru-RU,ru;q=0.9"}
+    timeout = aiohttp.ClientTimeout(total=12)
+    async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
+        async with session.get(url, allow_redirects=True) as response:
+            return await response.text(errors="ignore")
+
+
+async def _search_hitmotop(query: str) -> list[dict[str, Any]]:
+    html_text = await _fetch_hitmotop_html(query)
+    if not html_text:
         return []
+    return await asyncio.to_thread(_parse_hitmotop_html, html_text)
+
+
+def _merge_results(source_lists: list[list[dict[str, Any]]], limit: int) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    max_len = max((len(items) for items in source_lists), default=0)
+    for index in range(max_len):
+        for items in source_lists:
+            if index >= len(items):
+                continue
+            result = items[index]
+            key = _result_key(result)
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(result)
+            if len(merged) >= limit:
+                return merged
+    return merged
+
+
+async def search_music(query: str, limit: int = SEARCH_LIMIT) -> list[dict[str, Any]]:
+    clean_query = " ".join(str(query or "").split())[:300]
+    if not clean_query:
+        return []
+    gathered = await asyncio.gather(
+        asyncio.to_thread(_search_soundcloud_sync, clean_query),
+        _search_hitmotop(clean_query),
+        asyncio.to_thread(_search_youtube_music_sync, clean_query),
+        return_exceptions=True,
+    )
+    source_lists: list[list[dict[str, Any]]] = []
+    for item in gathered:
+        if isinstance(item, Exception):
+            logger.warning("Music source failed: %s", item)
+            source_lists.append([])
+        elif isinstance(item, list):
+            source_lists.append(item)
+        else:
+            source_lists.append([])
+    return _merge_results(source_lists, max(1, int(limit or SEARCH_LIMIT)))
+
+
+async def search(query: str, limit: int = SEARCH_LIMIT) -> list[dict[str, Any]]:
+    return await search_music(query, limit=limit)
 
 
 def _summarize_info(info: dict[str, Any] | None) -> dict[str, Any]:
@@ -174,16 +394,12 @@ def _summarize_info(info: dict[str, Any] | None) -> dict[str, Any]:
         if not entries:
             raise MediaDownloadError("Video topilmadi.")
         info = entries[0]
-    duration = info.get("duration")
-    try:
-        duration_int = int(float(duration)) if duration is not None else None
-    except (TypeError, ValueError):
-        duration_int = None
+    duration = _duration_int(info.get("duration"))
     return {
         "id": str(info.get("id") or ""),
         "title": str(info.get("title") or "Video"),
         "uploader": _clean_uploader(info.get("uploader") or info.get("channel")),
-        "duration": duration_int,
+        "duration": duration,
         "thumbnail": _best_thumbnail(info),
         "url": info.get("webpage_url") or info.get("original_url") or "",
         "extractor": str(info.get("extractor_key") or info.get("extractor") or ""),
@@ -220,15 +436,55 @@ def _find_largest(directory: str, extensions: set[str]) -> Path | None:
     return max(candidates, key=lambda path: path.stat().st_size)
 
 
+def _run_ffmpeg(args: list[str], timeout: int = 180) -> subprocess.CompletedProcess[str]:
+    result = subprocess.run(
+        args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise MediaDownloadError(result.stderr.strip()[-500:] or "ffmpeg xatosi.")
+    return result
+
+
+def extract_mp3(video_path: Path, output_path: Path) -> Path:
+    _run_ffmpeg(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(video_path),
+            "-vn",
+            "-acodec",
+            "libmp3lame",
+            "-b:a",
+            "192k",
+            "-id3v2_version",
+            "3",
+            str(output_path),
+        ]
+    )
+    if not output_path.exists() or output_path.stat().st_size == 0:
+        raise MediaDownloadError("MP3 fayl yaratilmadi.")
+    return output_path
+
+
 def _download_video_sync(url: str, height: int, directory: str) -> tuple[Path, dict[str, Any]]:
-    options = _base_opts()
+    if height >= 720:
+        fmt = "bestvideo[height<=720][filesize_approx<45M]+bestaudio/best[height<=720]/best"
+    elif height <= 360:
+        fmt = "bestvideo[height<=360]+bestaudio/best[height<=360]/best"
+    else:
+        fmt = f"bestvideo[height<={height}]+bestaudio/best[height<={height}]/best"
+    options = _base_opts(youtube=True)
     options.update(
         {
-            "format": (
-                f"bv*[height<={height}][ext=mp4]+ba[ext=m4a]/"
-                f"bv*[height<={height}]+ba/"
-                f"b[height<={height}]/b"
-            ),
+            "format": fmt,
             "merge_output_format": "mp4",
             "outtmpl": str(Path(directory) / "video-%(id)s.%(ext)s"),
             "noplaylist": True,
@@ -259,8 +515,8 @@ async def download_video(url: str, height: int, directory: str) -> tuple[Path, d
     return await asyncio.to_thread(_download_video_sync, url, height, directory)
 
 
-def _download_audio_sync(url: str, directory: str) -> tuple[Path, dict[str, Any]]:
-    options = _base_opts()
+def _download_audio_sync(url: str, directory: str, youtube: bool = False) -> tuple[Path, dict[str, Any]]:
+    options = _base_opts(youtube=youtube)
     options.update(
         {
             "format": "bestaudio/best",
@@ -322,14 +578,121 @@ def _download_audio_sync(url: str, directory: str) -> tuple[Path, dict[str, Any]
 
 
 async def download_audio(url: str, directory: str) -> tuple[Path, dict[str, Any]]:
-    return await asyncio.to_thread(_download_audio_sync, url, directory)
+    return await asyncio.to_thread(_download_audio_sync, url, directory, False)
+
+
+async def _download_direct_mp3(url: str, directory: str) -> Path:
+    target = Path(directory) / "direct.mp3"
+    data: bytes | None = None
+    try:
+        from curl_cffi.requests import AsyncSession
+
+        async with AsyncSession(impersonate="chrome", timeout=20) as session:
+            response = await session.get(url)
+            content = getattr(response, "content", b"")
+            if isinstance(content, bytes) and content:
+                data = content
+    except Exception as exc:
+        logger.debug("Direct MP3 curl_cffi failed, trying aiohttp: %s", exc)
+    if data is None:
+        timeout = aiohttp.ClientTimeout(total=45)
+        headers = {"User-Agent": USER_AGENT}
+        async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
+            async with session.get(url, allow_redirects=True) as response:
+                if response.status != 200:
+                    raise MediaDownloadError("Direct MP3 yuklab bo'lmadi.")
+                chunks: list[bytes] = []
+                size = 0
+                async for chunk in response.content.iter_chunked(64 * 1024):
+                    size += len(chunk)
+                    if size > MAX_UPLOAD_SIZE:
+                        raise FileTooLargeError("Audio fayl 50 MB limitidan katta.")
+                    chunks.append(chunk)
+                data = b"".join(chunks)
+    if not data or len(data) < 50 * 1024:
+        raise MediaDownloadError("Direct MP3 fayl juda kichik yoki bo'sh.")
+    if len(data) > MAX_UPLOAD_SIZE:
+        raise FileTooLargeError("Audio fayl 50 MB limitidan katta.")
+    target.write_bytes(data)
+    return target
+
+
+def _result_summary(result: dict[str, Any], info: dict[str, Any] | None = None) -> dict[str, Any]:
+    info = info or {}
+    title = str(info.get("title") or result.get("title") or "Audio")
+    performer = str(info.get("uploader") or result.get("performer") or result.get("artist") or "")
+    duration = _duration_int(info.get("duration") or result.get("duration") or 0)
+    return {
+        "id": str(result.get("id") or info.get("id") or ""),
+        "title": title,
+        "performer": performer,
+        "uploader": performer,
+        "artist": performer,
+        "duration": duration,
+        "thumbnail": info.get("thumbnail") or result.get("thumbnail"),
+        "url": str(result.get("url") or info.get("url") or ""),
+        "source": str(result.get("source") or ""),
+    }
+
+
+async def _download_result_once(result: dict[str, Any], directory: str) -> tuple[Path, dict[str, Any]]:
+    source = str(result.get("source") or "")
+    url = str(result.get("url") or "")
+    if source == "hitmotop":
+        direct_url = str(result.get("direct_url") or url or "")
+        if direct_url:
+            path = await _download_direct_mp3(direct_url, directory)
+            return path, _result_summary(result)
+    if source == "youtube":
+        path, info = await asyncio.to_thread(_download_audio_sync, url, directory, True)
+        return path, _result_summary(result, info)
+    path, info = await asyncio.to_thread(_download_audio_sync, url, directory, False)
+    return path, _result_summary(result, info)
+
+
+async def download_track(result: dict[str, Any], directory: str) -> tuple[Path, dict[str, Any]]:
+    try:
+        return await _download_result_once(result, directory)
+    except FileTooLargeError:
+        raise
+    except Exception as primary_exc:
+        performer = str(result.get("performer") or result.get("artist") or "").strip()
+        title = str(result.get("title") or "").strip()
+        query = f"{performer} {title}".strip() or title
+        if not query:
+            raise MediaDownloadError(str(primary_exc)) from primary_exc
+        candidates = await search_music(query, limit=20)
+        ordered = [item for item in candidates if str(item.get("id")) != str(result.get("id"))]
+        ordered.extend(candidates)
+        last_exc: Exception | None = primary_exc
+        for candidate in ordered[:8]:
+            try:
+                path, info = await _download_result_once(candidate, directory)
+                merged = dict(info)
+                if title:
+                    merged["title"] = title
+                if performer:
+                    merged["performer"] = performer
+                    merged["uploader"] = performer
+                    merged["artist"] = performer
+                return path, merged
+            except FileTooLargeError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                continue
+        raise MediaDownloadError(str(last_exc or primary_exc)) from primary_exc
 
 
 def _download_media_sync(url: str, directory: str) -> list[Path]:
-    options = _base_opts()
+    fmt = (
+        "best[ext=mp4][filesize<50M]/best[ext=mp4][filesize_approx<50M]/"
+        "best[ext=mp4]/bestvideo[height<=720]+bestaudio/best"
+    )
+    options = _base_opts(impersonate=True)
     options.update(
         {
-            "format": "bv*+ba/b",
+            "format": fmt,
             "merge_output_format": "mp4",
             "outtmpl": str(Path(directory) / "media-%(autonumber)s-%(id)s.%(ext)s"),
             "noplaylist": False,
@@ -422,10 +785,7 @@ async def _download_direct(session: aiohttp.ClientSession, url: str, path: Path)
 
 
 async def _og_fallback(url: str, directory: str) -> list[Path]:
-    headers = {
-        "User-Agent": USER_AGENT,
-        "Accept-Language": "en-US,en;q=0.9",
-    }
+    headers = {"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"}
     timeout = aiohttp.ClientTimeout(total=45)
     files: list[Path] = []
     try:
@@ -473,44 +833,6 @@ async def download_media(url: str, directory: str) -> list[Path]:
     return await _og_fallback(url, directory)
 
 
-def _run_ffmpeg(args: list[str], timeout: int = 180) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(
-        args,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        check=False,
-    )
-    if result.returncode != 0:
-        raise MediaDownloadError(result.stderr.strip()[-500:] or "ffmpeg xatosi.")
-    return result
-
-
-def extract_mp3(video_path: Path, output_path: Path) -> Path:
-    _run_ffmpeg(
-        [
-            "ffmpeg",
-            "-y",
-            "-i",
-            str(video_path),
-            "-vn",
-            "-acodec",
-            "libmp3lame",
-            "-b:a",
-            "192k",
-            "-id3v2_version",
-            "3",
-            str(output_path),
-        ]
-    )
-    if not output_path.exists() or output_path.stat().st_size == 0:
-        raise MediaDownloadError("MP3 fayl yaratilmadi.")
-    return output_path
-
-
 async def prepare_thumbnail(url: str | None, directory: str) -> Path | None:
     if not url:
         return None
@@ -534,10 +856,7 @@ async def prepare_thumbnail(url: str | None, directory: str) -> Path | None:
                     "-i",
                     str(source),
                     "-vf",
-                    (
-                        "scale=320:320:force_original_aspect_ratio=decrease,"
-                        "pad=320:320:(ow-iw)/2:(oh-ih)/2:color=black"
-                    ),
+                    "scale=320:320:force_original_aspect_ratio=decrease,pad=320:320:(ow-iw)/2:(oh-ih)/2:color=black",
                     "-q:v",
                     quality,
                     str(target),

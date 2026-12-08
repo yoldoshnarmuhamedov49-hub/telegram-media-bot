@@ -10,6 +10,14 @@ from bot.services.sessions import create_music_session
 from bot.utils import esc, format_duration
 
 
+def _display_title(result: dict[str, Any]) -> str:
+    title = str(result.get("title") or "Noma'lum")
+    performer = str(result.get("performer") or result.get("artist") or "").strip()
+    if performer and performer.lower() not in title.lower():
+        return f"{title} - {performer}"
+    return title
+
+
 def render_music_page(
     query: str,
     results: list[dict[str, Any]],
@@ -18,20 +26,20 @@ def render_music_page(
 ) -> str:
     lines: list[str] = []
     if recognized:
-        title = recognized.get("title") or ""
-        artist = recognized.get("artist") or ""
-        header = f"🎵 <b>Topildi:</b> {esc(title)}"
-        if artist:
-            header += f" — {esc(artist)}"
-        lines.append(header)
+        title = str(recognized.get("title") or "")
+        artist = str(recognized.get("artist") or "")
+        if artist and title:
+            lines.append(f"🎵 <b>Topildi:</b> {esc(artist)} - {esc(title)}")
+        elif title:
+            lines.append(f"🎵 <b>Topildi:</b> {esc(title)}")
         lines.append("")
     lines.append(f"🔍 {esc(query)}")
     lines.append("")
     start = page * SEARCH_PAGE_SIZE
-    for offset, result in enumerate(results[start : start + SEARCH_PAGE_SIZE], start=1):
-        title = esc(result.get("title") or "Noma'lum")
+    page_results = results[start : start + SEARCH_PAGE_SIZE]
+    for offset, result in enumerate(page_results, start=1):
         duration = format_duration(result.get("duration"))
-        lines.append(f"<b>{offset}.</b> {title} <b>{duration}</b>")
+        lines.append(f"<b>{offset}.</b> {esc(_display_title(result))} <b>{duration}</b>")
     return "\n".join(lines)
 
 

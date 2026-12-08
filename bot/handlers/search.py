@@ -8,17 +8,12 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import StateFilter
 from aiogram.types import CallbackQuery, FSInputFile, Message
 
-from bot.constants import (
-    SEARCH_PAGE_SIZE,
-    SETTING_SIGNATURE,
-    STAT_DOWNLOADS,
-    STAT_SEARCHES,
-)
+from bot.constants import SEARCH_PAGE_SIZE, SETTING_CAPTION_AD
 from bot.database import (
     delete_audio_cache,
     get_audio_cache,
     get_setting,
-    increment_stat,
+    record_download,
     save_audio_cache,
 )
 from bot.keyboards import music_page_keyboard
@@ -31,7 +26,7 @@ logger = logging.getLogger(__name__)
 router = Router(name="search")
 
 
-@router.message(StateFilter(None), F.text, ~F.text.startswith("/"))
+@router.message(StateFilter(None), F.chat.type == "private", F.text, ~F.text.startswith("/"))
 async def search_message(message: Message, bot: Bot) -> None:
     text = (message.text or "").strip()
     if not text:
@@ -41,7 +36,7 @@ async def search_message(message: Message, bot: Bot) -> None:
     query = text[:300]
     wait_message = await message.reply("⏳")
     try:
-        results = await downloader.search(query)
+        results = await downloader.search_music(query)
         if not results:
             await message.answer(
                 "❌ Hech narsa topilmadi. Boshqacha nom yozib ko'ring yoki havola yuboring."
@@ -54,7 +49,6 @@ async def search_message(message: Message, bot: Bot) -> None:
             query=query,
             results=results,
         )
-        await increment_stat(STAT_SEARCHES)
     except Exception as exc:
         logger.exception("Search message failed: %s", exc)
         await message.answer("❌ Qidiruvda xatolik yuz berdi. Birozdan so'ng qayta urinib ko'ring.")
@@ -63,28 +57,31 @@ async def search_message(message: Message, bot: Bot) -> None:
 
 
 async def _send_track(bot: Bot, chat_id: int, result: dict) -> None:
-    signature = await get_setting(SETTING_SIGNATURE)
-    cached = await get_audio_cache(str(result["id"]))
+    signature = await get_setting(SETTING_CAPTION_AD)
+    track_key = str(result.get("id") or "")
+    cached = await get_audio_cache(track_key) if track_key else None
     if cached is not None:
         try:
             await bot.send_audio(
                 chat_id=chat_id,
                 audio=cached.file_id,
+                title=(cached.title or None),
+                performer=(cached.performer or None),
+                duration=int(cached.duration or 0) or None,
                 caption=make_caption(None, signature),
             )
-            await increment_stat(STAT_DOWNLOADS)
+            await record_download("music")
             return
         except TelegramBadRequest as exc:
             logger.warning("Cached track send failed: %s", exc)
-            await delete_audio_cache(str(result["id"]))
+            await delete_audio_cache(track_key)
 
     with tempfile.TemporaryDirectory(prefix="melody-audio-") as directory:
-        path, info = await downloader.download_audio(str(result["url"]), directory)
+        path, info = await downloader.download_track(result, directory)
         title = str(info.get("title") or result.get("title") or "Audio")[:64]
-        performer = str(info.get("uploader") or result.get("performer") or "")[:64]
-        duration_value = info.get("duration") or result.get("duration") or 0
+        performer = str(info.get("performer") or info.get("uploader") or result.get("performer") or result.get("artist") or "")[:64]
         try:
-            duration = int(duration_value)
+            duration = int(info.get("duration") or result.get("duration") or 0)
         except (TypeError, ValueError):
             duration = 0
         thumbnail_url = result.get("thumbnail") or info.get("thumbnail")
@@ -98,15 +95,15 @@ async def _send_track(bot: Bot, chat_id: int, result: dict) -> None:
             thumbnail=FSInputFile(thumbnail) if thumbnail else None,
             caption=make_caption(None, signature),
         )
-        if sent.audio is not None:
+        if getattr(sent, "audio", None) is not None and track_key:
             await save_audio_cache(
-                track_id=str(result["id"]),
+                track_key=track_key,
                 file_id=sent.audio.file_id,
                 title=title,
                 performer=performer,
-                duration=duration or None,
+                duration=duration,
             )
-        await increment_stat(STAT_DOWNLOADS)
+        await record_download("music")
 
 
 @router.callback_query(F.data.startswith("m:"))
@@ -133,8 +130,8 @@ async def music_callback(callback: CallbackQuery, bot: Bot) -> None:
         if callback.message is not None:
             try:
                 await callback.message.delete()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Music result delete failed: %s", exc)
         return
 
     if action == "p":
@@ -161,23 +158,23 @@ async def music_callback(callback: CallbackQuery, bot: Bot) -> None:
                     text,
                     reply_markup=music_page_keyboard(session_id, page, len(results)),
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Music page edit failed: %s", exc)
         await callback.answer()
         return
 
-    if action != "s" or len(parts) < 5:
+    if action != "s" or len(parts) < 4:
         await callback.answer()
         return
 
     try:
-        page = int(parts[3])
-        local = int(parts[4])
+        local_number = int(parts[3])
     except ValueError:
         await callback.answer("❌ Noto'g'ri tanlov.", show_alert=True)
         return
-    index = page * SEARCH_PAGE_SIZE + local
-    if index < 0 or index >= len(results):
+    page = int(data.get("page") or 0)
+    index = page * SEARCH_PAGE_SIZE + (local_number - 1)
+    if local_number < 1 or local_number > SEARCH_PAGE_SIZE or index < 0 or index >= len(results):
         await callback.answer("❌ Trek topilmadi.", show_alert=True)
         return
 

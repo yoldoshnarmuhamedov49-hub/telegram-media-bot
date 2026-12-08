@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import html
+import logging
 import re
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
@@ -17,6 +18,8 @@ from bot.constants import (
     YOUTUBE_RE,
 )
 
+logger = logging.getLogger(__name__)
+
 
 def utcnow() -> datetime:
     return datetime.now(UTC).replace(tzinfo=None)
@@ -29,9 +32,14 @@ def esc(value: object) -> str:
 
 
 def format_duration(seconds: float | None) -> str:
-    if not seconds or seconds < 0:
+    if seconds is None:
         return "0:00"
-    total = int(seconds)
+    try:
+        total = int(float(seconds))
+    except (TypeError, ValueError):
+        return "0:00"
+    if total < 0:
+        return "0:00"
     hours, remainder = divmod(total, 3600)
     minutes, secs = divmod(remainder, 60)
     if hours:
@@ -45,7 +53,9 @@ def human_size(size: float | None) -> str:
     value = float(size)
     for unit in ("B", "KB", "MB", "GB"):
         if value < 1024 or unit == "GB":
-            return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} {unit}"
+            if unit == "B":
+                return f"{int(value)} {unit}"
+            return f"{value:.1f} {unit}"
         value /= 1024
     return f"{value:.1f} GB"
 
@@ -56,7 +66,7 @@ def extract_url(text: str | None) -> str | None:
     match = URL_RE.search(text)
     if not match:
         return None
-    url = match.group(0).rstrip(".,;:!?»”\"'")
+    url = match.group(0).rstrip(".,;:!?»)\"'")
     while url.endswith(")") and url.count("(") < url.count(")"):
         url = url[:-1]
     while url.endswith("]") and url.count("[") < url.count("]"):
@@ -156,9 +166,9 @@ async def safe_delete(message: Message | None) -> None:
     try:
         await message.delete()
     except TelegramBadRequest:
-        pass
-    except Exception:
-        pass
+        logger.debug("Message delete skipped: already gone or not editable")
+    except Exception as exc:
+        logger.debug("Message delete failed: %s", exc)
 
 
 async def safe_edit_text(message: Message | None, text: str, reply_markup=None) -> None:
@@ -167,6 +177,6 @@ async def safe_edit_text(message: Message | None, text: str, reply_markup=None) 
     try:
         await message.edit_text(text, reply_markup=reply_markup, parse_mode="HTML")
     except TelegramBadRequest:
-        pass
-    except Exception:
-        pass
+        logger.debug("Message edit skipped: not changed or not editable")
+    except Exception as exc:
+        logger.debug("Message edit failed: %s", exc)

@@ -88,15 +88,21 @@ async def extract_segment(source: Path, target: Path) -> Path:
 async def close_shazam() -> None:
     try:
         await _shazam.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Shazam close failed: %s", exc)
 
 
 async def recognize_file(source: Path, workdir: str) -> dict[str, Any] | None:
     segment = Path(workdir) / "shazam-segment.wav"
     await extract_segment(source, segment)
     try:
-        result = await _shazam.recognize(str(segment))
+        if hasattr(_shazam, "recognize"):
+            result = await _shazam.recognize(str(segment))
+        elif hasattr(_shazam, "recognize_song"):
+            result = await _shazam.recognize_song(str(segment))
+        else:
+            logger.warning("Shazam client has no recognize method")
+            return None
     except Exception as exc:
         logger.warning("Shazam recognition failed: %s", exc)
         return None

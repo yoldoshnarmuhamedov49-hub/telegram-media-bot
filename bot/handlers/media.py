@@ -5,6 +5,7 @@ import logging
 import secrets
 import tempfile
 from pathlib import Path
+from typing import Any
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
@@ -16,16 +17,14 @@ from bot.constants import (
     IMAGE_EXTENSIONS,
     MAX_BOT_DOWNLOAD,
     MAX_UPLOAD_SIZE,
-    SETTING_SIGNATURE,
-    STAT_DOWNLOADS,
-    STAT_SHAZAM,
+    SETTING_CAPTION_AD,
     VIDEO_EXTENSIONS,
 )
 from bot.database import (
     delete_media_cache,
     get_media_cache,
     get_setting,
-    increment_stat,
+    record_download,
     save_media_cache,
 )
 from bot.keyboards import download_menu_keyboard, video_actions_keyboard
@@ -54,22 +53,18 @@ class HasUrl(BaseFilter):
         return bool(extract_url(message.text))
 
 
-def _cache_base(info: dict) -> str:
-    base = str(info.get("id") or "")
-    if base:
-        return base
-    source = str(info.get("url") or "")
-    return hashlib.sha256(source.encode("utf-8")).hexdigest()[:24]
+def _url_hash(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
-def _menu_text(info: dict) -> str:
+def _menu_text(info: dict[str, Any]) -> str:
     title = esc(info.get("title") or "Video")
     duration = format_duration(info.get("duration"))
     uploader = esc(info.get("uploader") or "")
-    meta = f"вЏ± {duration}"
+    meta = f"⏱ {duration}"
     if uploader:
-        meta += f" | рџ‘¤ {uploader}"
-    return f"рџЋ¬ <b>{title}</b>\n{meta}\n\nKerakli formatni tanlang:"
+        meta += f" | 👤 {uploader}"
+    return f"🎬 <b>{title}</b>\n{meta}\n\nKerakli formatni tanlang:"
 
 
 async def _send_video_with_actions(
@@ -127,10 +122,10 @@ async def _send_video_with_actions(
             return False
     file_id = None
     file_size = 0
-    if sent.video is not None:
+    if getattr(sent, "video", None) is not None:
         file_id = sent.video.file_id
         file_size = sent.video.file_size or 0
-    elif sent.document is not None:
+    elif getattr(sent, "document", None) is not None:
         file_id = sent.document.file_id
         file_size = sent.document.file_size or 0
     if not file_id:
@@ -150,10 +145,9 @@ async def _send_video_with_actions(
     )
     if cache_key:
         await save_media_cache(
-            cache_key=cache_key,
+            url_hash=cache_key,
             file_id=file_id,
             media_type="video",
-            title=title,
         )
     return True
 
@@ -161,13 +155,13 @@ async def _send_video_with_actions(
 async def _send_direct_media(
     *, bot: Bot, chat_id: int, user_id: int, url: str, platform: str
 ) -> None:
-    signature = await get_setting(SETTING_SIGNATURE)
+    signature = await get_setting(SETTING_CAPTION_AD)
     with tempfile.TemporaryDirectory(prefix="melody-direct-") as directory:
         files = await downloader.download_media(url, directory)
         if not files:
             await bot.send_message(
                 chat_id,
-                "вќЊ Media yuklab bo'lmadi. Havola yopiq bo'lishi yoki cookies talab qilishi mumkin.",
+                "❌ Media yuklab bo'lmadi. Havola yopiq bo'lishi yoki cookies talab qilishi mumkin.",
             )
             return
         sent_any = False
@@ -195,7 +189,7 @@ async def _send_direct_media(
                     )
                     if delivered:
                         sent_any = True
-                        await increment_stat(STAT_DOWNLOADS)
+                        await record_download("video")
                 elif suffix in AUDIO_EXTENSIONS:
                     await bot.send_audio(
                         chat_id=chat_id,
@@ -204,7 +198,7 @@ async def _send_direct_media(
                         caption=make_caption(None, signature),
                     )
                     sent_any = True
-                    await increment_stat(STAT_DOWNLOADS)
+                    await record_download("music")
                 else:
                     await bot.send_document(
                         chat_id=chat_id,
@@ -219,11 +213,11 @@ async def _send_direct_media(
         if not sent_any:
             await bot.send_message(
                 chat_id,
-                "вќЊ Fayl 50 MB limitidan katta yoki yuborishning imkoni bo'lmadi.",
+                "❌ Fayl 50 MB limitidan katta yoki yuborishning imkoni bo'lmadi.",
             )
 
 
-@router.message(StateFilter(None), HasUrl())
+@router.message(StateFilter(None), F.chat.type == "private", HasUrl())
 async def url_message(message: Message, bot: Bot) -> None:
     url = extract_url(message.text)
     if not url:
@@ -231,18 +225,18 @@ async def url_message(message: Message, bot: Bot) -> None:
     platform = detect_platform(url)
     if platform is None:
         await message.reply(
-            "вќЊ Bu havola qo'llab-quvvatlanmaydi.\n\n"
+            "❌ Bu havola qo'llab-quvvatlanmaydi.\n\n"
             "YouTube, Instagram, TikTok, Pinterest yoki Telegram Stories havolasini yuboring."
         )
         return
-    wait_message = await message.reply("вЏі")
+    wait_message = await message.reply("⏳")
     try:
         if platform == "youtube":
             try:
                 info = await downloader.get_info(url)
             except downloader.MediaDownloadError:
                 await message.answer(
-                    "вќЊ Video ma'lumotlarini olib bo'lmadi. Havolani tekshirib qayta yuboring."
+                    "❌ Video ma'lumotlarini olib bo'lmadi. Havolani tekshirib qayta yuboring."
                 )
                 return
             session_info = dict(info)
@@ -265,41 +259,67 @@ async def url_message(message: Message, bot: Bot) -> None:
             )
     except Exception as exc:
         logger.exception("URL handling failed: %s", exc)
-        await message.answer("вќЊ Kutilmagan xatolik yuz berdi. Qayta urinib ko'ring.")
+        await message.answer("❌ Kutilmagan xatolik yuz berdi. Qayta urinib ko'ring.")
     finally:
         await safe_delete(wait_message)
+
+
+async def _youtube_mp3_with_fallback(url: str, info: dict[str, Any], directory: str) -> tuple[Path, dict[str, Any]]:
+    try:
+        return await downloader.download_audio(url, directory)
+    except downloader.FileTooLargeError:
+        raise
+    except downloader.MediaDownloadError:
+        title = str(info.get("title") or "")
+        performer = str(info.get("uploader") or "")
+        query = f"{performer} {title}".strip() or title
+        if not query:
+            raise
+        result = {
+            "id": f"yt:{info.get('id') or _url_hash(url)[:16]}",
+            "title": title,
+            "performer": performer,
+            "artist": performer,
+            "duration": info.get("duration") or 0,
+            "url": url,
+            "webpage_url": url,
+            "direct_url": None,
+            "thumbnail": info.get("thumbnail"),
+            "source": "youtube",
+        }
+        return await downloader.download_track(result, directory)
 
 
 @router.callback_query(F.data.startswith("d:"))
 async def download_callback(callback: CallbackQuery, bot: Bot) -> None:
     parts = (callback.data or "").split(":")
     if len(parts) < 3:
-        await callback.answer("вќЊ Noto'g'ri so'rov.", show_alert=True)
+        await callback.answer("❌ Noto'g'ri so'rov.", show_alert=True)
         return
     action, session_id = parts[1], parts[2]
     stored = await get_owned_session(session_id, callback.from_user.id, "download")
     if stored is None:
-        await callback.answer("вќЊ Tanlov eskirgan. Havolani qayta yuboring.", show_alert=True)
+        await callback.answer("❌ Tanlov eskirgan. Havolani qayta yuboring.", show_alert=True)
         return
     info = dict(stored.data)
     url = str(info.get("url") or "")
     if not url:
-        await callback.answer("вќЊ Havola topilmadi.", show_alert=True)
+        await callback.answer("❌ Havola topilmadi.", show_alert=True)
         return
     await callback.answer()
     if callback.message is None:
         return
     chat_id = callback.message.chat.id
     user_id = callback.from_user.id
-    wait_message = await callback.message.answer("вЏі")
-    signature = await get_setting(SETTING_SIGNATURE)
+    wait_message = await callback.message.answer("⏳")
+    signature = await get_setting(SETTING_CAPTION_AD)
     try:
         if action == "v":
             try:
                 height = int(parts[3]) if len(parts) > 3 else 720
             except ValueError:
                 height = 720
-            cache_key = f"video:{_cache_base(info)}:{height}"
+            cache_key = _url_hash(f"{url}|video:{height}")
             cached = await get_media_cache(cache_key)
             if cached is not None:
                 delivered = await _send_video_with_actions(
@@ -307,7 +327,7 @@ async def download_callback(callback: CallbackQuery, bot: Bot) -> None:
                     chat_id=chat_id,
                     user_id=user_id,
                     source=cached.file_id,
-                    title=cached.title or info.get("title"),
+                    title=info.get("title"),
                     signature=signature,
                     cache_key=cache_key,
                     source_url=url,
@@ -315,7 +335,7 @@ async def download_callback(callback: CallbackQuery, bot: Bot) -> None:
                     duration=info.get("duration"),
                 )
                 if delivered:
-                    await increment_stat(STAT_DOWNLOADS)
+                    await record_download("video")
                     return
                 await delete_media_cache(cache_key)
             with tempfile.TemporaryDirectory(prefix="melody-video-") as directory:
@@ -334,11 +354,11 @@ async def download_callback(callback: CallbackQuery, bot: Bot) -> None:
                     duration=summary.get("duration") or info.get("duration"),
                 )
                 if not delivered:
-                    await bot.send_message(chat_id, "вќЊ Videoni yuborib bo'lmadi.")
+                    await bot.send_message(chat_id, "❌ Videoni yuborib bo'lmadi.")
                     return
-                await increment_stat(STAT_DOWNLOADS)
+                await record_download("video")
         elif action == "a":
-            cache_key = f"audio:{_cache_base(info)}"
+            cache_key = _url_hash(f"{url}|audio")
             cached = await get_media_cache(cache_key)
             if cached is not None:
                 try:
@@ -347,18 +367,17 @@ async def download_callback(callback: CallbackQuery, bot: Bot) -> None:
                         audio=cached.file_id,
                         caption=make_caption(None, signature),
                     )
-                    await increment_stat(STAT_DOWNLOADS)
+                    await record_download("music")
                     return
                 except TelegramBadRequest as exc:
                     logger.warning("Cached audio send failed: %s", exc)
                     await delete_media_cache(cache_key)
             with tempfile.TemporaryDirectory(prefix="melody-mp3-") as directory:
-                path, summary = await downloader.download_audio(url, directory)
+                path, summary = await _youtube_mp3_with_fallback(url, info, directory)
                 title = str(summary.get("title") or info.get("title") or "Audio")[:64]
-                performer = str(summary.get("uploader") or info.get("uploader") or "")[:64]
-                duration_value = summary.get("duration") or info.get("duration") or 0
+                performer = str(summary.get("uploader") or summary.get("performer") or info.get("uploader") or "")[:64]
                 try:
-                    duration = int(duration_value)
+                    duration = int(summary.get("duration") or info.get("duration") or 0)
                 except (TypeError, ValueError):
                     duration = 0
                 thumbnail_url = summary.get("thumbnail") or info.get("thumbnail")
@@ -372,35 +391,45 @@ async def download_callback(callback: CallbackQuery, bot: Bot) -> None:
                     thumbnail=FSInputFile(thumbnail) if thumbnail else None,
                     caption=make_caption(None, signature),
                 )
-                if sent.audio is not None:
+                if getattr(sent, "audio", None) is not None:
                     await save_media_cache(
-                        cache_key=cache_key,
+                        url_hash=cache_key,
                         file_id=sent.audio.file_id,
                         media_type="audio",
-                        title=title,
                     )
-                await increment_stat(STAT_DOWNLOADS)
+                await record_download("music")
         elif action == "s":
             with tempfile.TemporaryDirectory(prefix="melody-shazam-") as directory:
-                path, _summary = await downloader.download_audio(url, directory)
+                result = {
+                    "id": f"yt:{info.get('id') or _url_hash(url)[:16]}",
+                    "title": str(info.get("title") or ""),
+                    "performer": str(info.get("uploader") or ""),
+                    "artist": str(info.get("uploader") or ""),
+                    "duration": info.get("duration") or 0,
+                    "url": url,
+                    "webpage_url": url,
+                    "direct_url": None,
+                    "thumbnail": info.get("thumbnail"),
+                    "source": "youtube",
+                }
+                path, _summary = await downloader.download_track(result, directory)
                 recognized = await shazam.recognize_file(path, directory)
-                await increment_stat(STAT_SHAZAM)
+                await record_download("shazam")
                 if not recognized:
                     await bot.send_message(
                         chat_id,
-                        "вќЊ Qo'shiq aniqlanmadi. Boshqa video yoki audio bilan urinib ko'ring.",
+                        "❌ Qo'shiq aniqlanmadi. Boshqa video yoki audio bilan urinib ko'ring.",
                     )
                     return
-                query = f"{recognized['title']} {recognized.get('artist') or ''}".strip()
-                results = await downloader.search(query)
-                if not results and recognized.get("artist"):
-                    results = await downloader.search(str(recognized["title"]))
+                query = f"{recognized.get('artist') or ''} {recognized.get('title') or ''}".strip()
+                results = await downloader.search_music(query)
+                if not results and recognized.get("title"):
+                    results = await downloader.search_music(str(recognized["title"]))
                 if not results:
                     await bot.send_message(
                         chat_id,
-                        f"рџЋµ <b>Topildi:</b> {esc(recognized['title'])} вЂ” "
-                        f"{esc(recognized.get('artist') or '')}\n\n"
-                        "вќЊ Musiqa ro'yxatini shakllantirib bo'lmadi.",
+                        f"🎵 <b>Topildi:</b> {esc(recognized.get('artist') or '')} - {esc(recognized.get('title') or '')}\n\n"
+                        "❌ Musiqa ro'yxatini shakllantirib bo'lmadi.",
                     )
                     return
                 await send_music_results(
@@ -413,20 +442,20 @@ async def download_callback(callback: CallbackQuery, bot: Bot) -> None:
                     recognized=recognized,
                 )
         else:
-            await bot.send_message(chat_id, "вќЊ Noma'lum amal.")
+            await bot.send_message(chat_id, "❌ Noma'lum amal.")
     except downloader.FileTooLargeError:
         await bot.send_message(
             chat_id,
-            "вќЊ Fayl 50 MB limitidan katta. Pastroq sifatni yoki MP3 variantini tanlang.",
+            "❌ Fayl 50 MB limitidan katta. Pastroq sifatni yoki MP3 variantini tanlang.",
         )
     except downloader.MediaDownloadError:
         await bot.send_message(
             chat_id,
-            "вќЊ Media yuklab bo'lmadi. Havolani tekshirib qayta urinib ko'ring.",
+            "❌ Media yuklab bo'lmadi. Havolani tekshirib qayta urinib ko'ring.",
         )
     except Exception as exc:
         logger.exception("Download callback failed: %s", exc)
-        await bot.send_message(chat_id, "вќЊ Kutilmagan xatolik yuz berdi.")
+        await bot.send_message(chat_id, "❌ Kutilmagan xatolik yuz berdi.")
     finally:
         await safe_delete(wait_message)
 
@@ -435,16 +464,16 @@ async def download_callback(callback: CallbackQuery, bot: Bot) -> None:
 async def video_action_callback(callback: CallbackQuery, bot: Bot) -> None:
     parts = (callback.data or "").split(":")
     if len(parts) < 3:
-        await callback.answer("вќЊ Noto'g'ri so'rov.", show_alert=True)
+        await callback.answer("❌ Noto'g'ri so'rov.", show_alert=True)
         return
     action, session_id = parts[1], parts[2]
     stored = await get_owned_session(session_id, callback.from_user.id, "media")
     if stored is None:
-        await callback.answer("вќЊ Tugma eskirgan.", show_alert=True)
+        await callback.answer("❌ Tugma eskirgan.", show_alert=True)
         return
     file_id = str(stored.data.get("file_id") or "")
     if not file_id:
-        await callback.answer("вќЊ Media topilmadi.", show_alert=True)
+        await callback.answer("❌ Media topilmadi.", show_alert=True)
         return
     source_url = str(stored.data.get("source_url") or "")
     try:
@@ -458,22 +487,19 @@ async def video_action_callback(callback: CallbackQuery, bot: Bot) -> None:
     user_id = callback.from_user.id
     title = str(stored.data.get("title") or "")[:64]
     performer = str(stored.data.get("performer") or "")[:64]
-    duration_value = stored.data.get("duration") or 0
     try:
-        duration = int(duration_value)
+        duration = int(stored.data.get("duration") or 0)
     except (TypeError, ValueError):
         duration = 0
-    wait_message = await callback.message.answer("вЏі")
-    signature = await get_setting(SETTING_SIGNATURE)
+    wait_message = await callback.message.answer("⏳")
+    signature = await get_setting(SETTING_CAPTION_AD)
     try:
         with tempfile.TemporaryDirectory(prefix="melody-video-action-") as directory:
             source = Path(directory) / "source.bin"
 
             async def _get_audio_source() -> Path:
                 if file_size > MAX_BOT_DOWNLOAD and source_url:
-                    audio_path, _summary = await downloader.download_audio(
-                        source_url, directory
-                    )
+                    audio_path, _summary = await downloader.download_audio(source_url, directory)
                     return audio_path
                 try:
                     await bot.download(file_id, destination=source)
@@ -484,31 +510,28 @@ async def video_action_callback(callback: CallbackQuery, bot: Bot) -> None:
                         raise downloader.MediaDownloadError(
                             "Fayl 20 MB dan katta, uni bot orqali yuklab bo'lmadi."
                         ) from exc
-                    audio_path, _summary = await downloader.download_audio(
-                        source_url, directory
-                    )
+                    audio_path, _summary = await downloader.download_audio(source_url, directory)
                     return audio_path
 
             if action == "s":
                 audio_source = await _get_audio_source()
                 recognized = await shazam.recognize_file(audio_source, directory)
-                await increment_stat(STAT_SHAZAM)
+                await record_download("shazam")
                 if not recognized:
                     await bot.send_message(
                         chat_id,
-                        "вќЊ Qo'shiq aniqlanmadi. Boshqa video bilan urinib ko'ring.",
+                        "❌ Qo'shiq aniqlanmadi. Boshqa video bilan urinib ko'ring.",
                     )
                     return
-                query = f"{recognized['title']} {recognized.get('artist') or ''}".strip()
-                results = await downloader.search(query)
-                if not results and recognized.get("artist"):
-                    results = await downloader.search(str(recognized["title"]))
+                query = f"{recognized.get('artist') or ''} {recognized.get('title') or ''}".strip()
+                results = await downloader.search_music(query)
+                if not results and recognized.get("title"):
+                    results = await downloader.search_music(str(recognized["title"]))
                 if not results:
                     await bot.send_message(
                         chat_id,
-                        f"рџЋµ <b>Topildi:</b> {esc(recognized['title'])} вЂ” "
-                        f"{esc(recognized.get('artist') or '')}\n\n"
-                        "вќЊ Musiqa ro'yxatini shakllantirib bo'lmadi.",
+                        f"🎵 <b>Topildi:</b> {esc(recognized.get('artist') or '')} - {esc(recognized.get('title') or '')}\n\n"
+                        "❌ Musiqa ro'yxatini shakllantirib bo'lmadi.",
                     )
                     return
                 await send_music_results(
@@ -534,19 +557,19 @@ async def video_action_callback(callback: CallbackQuery, bot: Bot) -> None:
                     duration=duration or None,
                     caption=make_caption(None, signature),
                 )
-                await increment_stat(STAT_DOWNLOADS)
+                await record_download("music")
             else:
-                await bot.send_message(chat_id, "вќЊ Noma'lum amal.")
+                await bot.send_message(chat_id, "❌ Noma'lum amal.")
     except downloader.FileTooLargeError:
-        await bot.send_message(chat_id, "вќЊ Audio fayl 50 MB limitidan katta.")
+        await bot.send_message(chat_id, "❌ Audio fayl 50 MB limitidan katta.")
     except downloader.MediaDownloadError:
         await bot.send_message(
             chat_id,
-            "вќЊ Audio ajratib olishning imkoni bo'lmadi. "
+            "❌ Audio ajratib olishning imkoni bo'lmadi. "
             "Fayl 20 MB dan katta bo'lsa, pastroq sifatda qayta yuklang.",
         )
     except Exception as exc:
         logger.exception("Video action failed: %s", exc)
-        await bot.send_message(chat_id, "вќЊ Kutilmagan xatolik yuz berdi.")
+        await bot.send_message(chat_id, "❌ Kutilmagan xatolik yuz berdi.")
     finally:
         await safe_delete(wait_message)

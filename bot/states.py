@@ -11,6 +11,7 @@ class SubscriptionStates(StatesGroup):
     waiting_chat = State()
     waiting_link = State()
     waiting_link_button = State()
+    waiting_external = State()
 
 
 class SettingsStates(StatesGroup):

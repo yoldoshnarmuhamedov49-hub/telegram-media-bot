@@ -15,12 +15,14 @@ from aiogram.types import BotCommand
 from aiohttp import web
 
 from bot.config import load_config
+from bot.constants import ALLOWED_UPDATES
 from bot.database import close_db, init_db
 from bot.handlers import admin, fallback, media, search, shazam, start
 from bot.middlewares.subscription import SubscriptionMiddleware
 from bot.middlewares.user import UserMiddleware
+from bot.services.broadcast import hourly_promo_loop
 from bot.services.shazam import close_shazam
-from bot.web import create_web_app, self_ping_loop
+from bot.web import create_web_app, keep_alive_loop
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +33,7 @@ def _setup_logging() -> None:
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     )
     logging.getLogger("aiogram.event").setLevel(logging.WARNING)
+    logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
 
 
 def _setup_dispatcher() -> Dispatcher:
@@ -43,11 +46,13 @@ def _setup_dispatcher() -> Dispatcher:
     dp.message.outer_middleware(subscription_middleware)
     dp.callback_query.outer_middleware(subscription_middleware)
 
+    # Audit order: chat events/start/check_sub, admin menu/FSM/auto filter,
+    # Shazam media, URL downloader, text music search, fallback last.
+    dp.include_router(start.router)
     dp.include_router(admin.router)
     dp.include_router(media.router)
     dp.include_router(shazam.router)
     dp.include_router(search.router)
-    dp.include_router(start.router)
     dp.include_router(fallback.router)
     return dp
 
@@ -57,8 +62,18 @@ async def _set_commands(bot: Bot) -> None:
         [
             BotCommand(command="start", description="Boshlash"),
             BotCommand(command="help", description="Yordam"),
+            BotCommand(command="admin", description="Admin panel"),
         ]
     )
+
+
+async def _cancel_tasks(tasks: list[asyncio.Task[Any]]) -> None:
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    for task in tasks:
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
 async def _run() -> None:
@@ -95,17 +110,19 @@ async def _run() -> None:
     await site.start()
     logger.info("Health server listening on 0.0.0.0:%s", config.port)
 
-    allowed_updates = dp.resolve_used_update_types()
-    ping_task: asyncio.Task[Any] | None = None
-    polling_task: asyncio.Task[Any] | None = None
     stop_event = asyncio.Event()
-
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             loop.add_signal_handler(sig, stop_event.set)
         except (NotImplementedError, RuntimeError):
-            pass
+            logger.debug("Signal handler unavailable for %s", sig)
+
+    background_loops: list[asyncio.Task[Any]] = [
+        asyncio.create_task(keep_alive_loop(bot, config)),
+        asyncio.create_task(hourly_promo_loop(bot)),
+    ]
+    polling_task: asyncio.Task[Any] | None = None
 
     try:
         if webhook_enabled:
@@ -113,11 +130,10 @@ async def _run() -> None:
             await bot.set_webhook(
                 url=config.webhook_url,
                 secret_token=config.webhook_secret,
-                allowed_updates=allowed_updates,
+                allowed_updates=ALLOWED_UPDATES,
                 drop_pending_updates=True,
             )
             logger.info("Webhook set to %s", config.webhook_url)
-            ping_task = asyncio.create_task(self_ping_loop(config))
             await stop_event.wait()
         else:
             await bot.delete_webhook(drop_pending_updates=True)
@@ -125,12 +141,12 @@ async def _run() -> None:
             polling_task = asyncio.create_task(
                 dp.start_polling(
                     bot,
-                    allowed_updates=allowed_updates,
+                    allowed_updates=ALLOWED_UPDATES,
                     handle_as_tasks=True,
                 )
             )
             stop_task = asyncio.create_task(stop_event.wait())
-            done, _ = await asyncio.wait(
+            done, _pending = await asyncio.wait(
                 {polling_task, stop_task},
                 return_when=asyncio.FIRST_COMPLETED,
             )
@@ -143,13 +159,14 @@ async def _run() -> None:
                     if exc is not None:
                         logger.error("Polling stopped unexpectedly", exc_info=exc)
                         raise exc
+            else:
+                polling_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await polling_task
     finally:
         logger.info("Shutting down")
-        if ping_task is not None:
-            ping_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await ping_task
-        if polling_task is not None:
+        await _cancel_tasks(background_loops)
+        if polling_task is not None and not polling_task.done():
             polling_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await polling_task

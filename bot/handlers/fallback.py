@@ -9,7 +9,21 @@ router = Router(name="fallback")
 
 @router.message(Command("admin"))
 async def admin_denied(message: Message) -> None:
-    await message.answer("⛔️ Bu buyruq faqat administrator uchun.")
+    if message.chat.type == "private":
+        await message.answer("⛔️ Bu buyruq faqat administrator uchun.")
+
+
+@router.message()
+async def message_unknown(message: Message) -> None:
+    if message.chat.type != "private":
+        return
+    if message.text and message.text.startswith("/"):
+        await message.answer("❌ Noma'lum buyruq. /help buyrug'ini yuboring.")
+        return
+    await message.answer(
+        "❌ Bu xabar turi qo'llab-quvvatlanmaydi.\n\n"
+        "Qo'shiq nomi, havola yoki audio/video yuboring."
+    )
 
 
 @router.callback_query(F.data.startswith("adm:"))

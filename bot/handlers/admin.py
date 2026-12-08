@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import asyncio
 import csv
 import json
 import logging
 import os
 import sqlite3
 import tempfile
+import urllib.parse
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -14,7 +14,7 @@ from pathlib import Path
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatMemberStatus
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import Command, StateFilter
+from aiogram.filters import BaseFilter, Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import (
     CallbackQuery,
@@ -25,42 +25,55 @@ from aiogram.types import (
 )
 
 from bot.config import load_config
-from bot.constants import SETTING_SIGNATURE
+from bot.constants import (
+    ADMIN_MENU_TEXTS,
+    ADMIN_TEXT_AUTO_OFF,
+    ADMIN_TEXT_AUTO_ON,
+    ADMIN_TEXT_BROADCAST_MENU,
+    ADMIN_TEXT_CANCEL,
+    ADMIN_TEXT_PANEL,
+    ADMIN_TEXT_STATS,
+    SETTING_CAPTION_AD,
+)
 from bot.database import (
     add_channel,
+    bump_sub_version,
     delete_channel,
     delete_setting,
     dump_all_tables,
     get_channels,
+    get_known_chat,
+    get_known_chats,
     get_setting,
     get_stats,
     get_user_ids,
     get_user_rows,
     set_setting,
     sqlite_database_path,
+    upsert_known_chat,
 )
 from bot.filters import AdminFilter
 from bot.keyboards import (
     admin_panel_keyboard,
+    admin_reply_keyboard,
     back_to_admin_keyboard,
     broadcast_buttons_prompt_keyboard,
     broadcast_preview_keyboard,
     broadcast_type_keyboard,
     cancel_to_admin_keyboard,
     cookies_keyboard,
+    promo_keyboard,
     signature_keyboard,
     subscription_manage_keyboard,
     subscription_type_keyboard,
 )
-from bot.services.broadcast import run_broadcast
-from bot.states import BroadcastStates, SettingsStates, SubscriptionStates
-from bot.utils import (
-    esc,
-    human_size,
-    parse_button_lines,
-    safe_delete,
-    utcnow,
+from bot.services.broadcast import (
+    copy_message_to_users,
+    run_broadcast,
+    send_hourly_promo,
 )
+from bot.states import BroadcastStates, SettingsStates, SubscriptionStates
+from bot.utils import esc, human_size, parse_button_lines, safe_delete, utcnow
 
 logger = logging.getLogger(__name__)
 router = Router(name="admin")
@@ -68,8 +81,22 @@ router.message.filter(AdminFilter())
 router.callback_query.filter(AdminFilter())
 
 _config = load_config()
+ADMIN_PANEL_TEXT = "🛠 <b>Admin panel</b>\n\nBo'limni tanlang:"
 
-ADMIN_PANEL_TEXT = "рџ›  <b>Admin panel</b>\n\nBo'limni tanlang:"
+
+class AutoBroadcastFilter(BaseFilter):
+    async def __call__(self, message: Message) -> bool:
+        user = getattr(message, "from_user", None)
+        if user is None or user.id != _config.admin_id:
+            return False
+        chat = getattr(message, "chat", None)
+        if chat is None or getattr(chat, "type", None) != "private":
+            return False
+        text = getattr(message, "text", None)
+        if isinstance(text, str) and (text in ADMIN_MENU_TEXTS or text.startswith("/")):
+            return False
+        mode = await get_setting("auto_broadcast_mode", "0")
+        return str(mode or "0") == "1"
 
 
 async def _edit(callback: CallbackQuery, text: str, markup=None) -> None:
@@ -78,17 +105,13 @@ async def _edit(callback: CallbackQuery, text: str, markup=None) -> None:
             await callback.message.edit_text(text, reply_markup=markup)
             return
         except TelegramBadRequest:
-            pass
-        except Exception:
-            pass
+            logger.debug("Admin edit not changed or not editable")
+        except Exception as exc:
+            logger.debug("Admin edit failed: %s", exc)
     try:
-        await callback.bot.send_message(
-            callback.from_user.id,
-            text,
-            reply_markup=markup,
-        )
-    except Exception:
-        pass
+        await callback.bot.send_message(callback.from_user.id, text, reply_markup=markup)
+    except Exception as exc:
+        logger.debug("Admin send fallback failed: %s", exc)
 
 
 def _buttons_markup(buttons: list[dict] | None) -> InlineKeyboardMarkup | None:
@@ -102,17 +125,24 @@ def _buttons_markup(buttons: list[dict] | None) -> InlineKeyboardMarkup | None:
     return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
-def _subscriptions_text(channels: list) -> str:
-    lines = ["рџ”ђ <b>Majburiy obunalar</b>", ""]
+def _subscriptions_text(channels: list, known_chats: list | None = None) -> str:
+    lines = ["🔐 <b>Majburiy obunalar</b>", ""]
     if not channels:
-        lines.append("Hozircha kanal qo'shilmagan.")
+        lines.append("Hozircha kanal/guruh/link qo'shilmagan.")
     else:
         for index, channel in enumerate(channels, start=1):
-            icon = "рџ“ў" if channel.kind == "telegram" else "рџ”—"
-            status = "вњ… tekshiriladi" if channel.check_enabled else "tekshiruvsiz"
-            lines.append(f"{index}. {icon} <b>{esc(channel.title)}</b> вЂ” {status}")
+            icon = "👥" if channel.chat_type in ("group", "supergroup") else "📢"
+            if not channel.check_member:
+                icon = "🔗"
+            status = "✅ tekshiriladi" if channel.check_member else "tekshiruvsiz"
+            lines.append(f"{index}. {icon} <b>{esc(channel.title)}</b> — {status}")
         lines.append("")
         lines.append("O'chirish uchun kanal tugmasini bosing.")
+    if known_chats:
+        lines.append("")
+        lines.append("Bot admin bo'lgan tayyor joylar:")
+        for known in known_chats[:15]:
+            lines.append(f"• {esc(known.title or known.chat_id)}")
     return "\n".join(lines)
 
 
@@ -123,8 +153,10 @@ async def _show_subscription_list(
     callback: CallbackQuery | None = None,
 ) -> None:
     channels = await get_channels()
-    text = _subscriptions_text(channels)
-    markup = subscription_manage_keyboard(channels)
+    known_chats = await get_known_chats()
+    added_ids = {str(channel.chat_id) for channel in channels if channel.chat_id}
+    text = _subscriptions_text(channels, known_chats)
+    markup = subscription_manage_keyboard(channels, known_chats, added_ids)
     if callback is not None:
         await _edit(callback, text, markup)
     else:
@@ -135,15 +167,15 @@ def _cookies_status_text() -> str:
     path = _config.cookies_path
     if not path.exists() or path.stat().st_size == 0:
         return (
-            "рџЌЄ <b>cookies.txt</b>\n\n"
-            "Holat: вќЊ mavjud emas\n\n"
+            "🍪 <b>cookies.txt</b>\n\n"
+            "Holat: ❌ mavjud emas\n\n"
             "YouTube va Instagram uchun cookies faylini yuklang."
         )
     stat = path.stat()
     modified = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M")
     return (
-        "рџЌЄ <b>cookies.txt</b>\n\n"
-        "Holat: вњ… mavjud\n"
+        "🍪 <b>cookies.txt</b>\n\n"
+        "Holat: ✅ mavjud\n"
         f"Hajm: <b>{human_size(stat.st_size)}</b>\n"
         f"Yangilangan: <b>{esc(modified)}</b>"
     )
@@ -163,13 +195,52 @@ def _normalize_chat_reference(raw: str) -> str | None:
     return None
 
 
+async def _invite_link_for(bot: Bot, chat) -> str | None:
+    username = getattr(chat, "username", None)
+    if username:
+        return f"https://t.me/{username}"
+    try:
+        return await bot.create_chat_invite_link(chat.id)
+    except Exception as exc:
+        logger.debug("Invite link creation failed for %s: %s", chat.id, exc)
+        return None
+
+
+async def _save_known(bot: Bot, chat):
+    return await upsert_known_chat(
+        chat_id=str(chat.id),
+        title=str(getattr(chat, "title", None) or getattr(chat, "username", None) or chat.id),
+        username=getattr(chat, "username", None),
+        chat_type=str(getattr(chat, "type", "channel")),
+        invite_link=await _invite_link_for(bot, chat),
+    )
+
+
+async def _stats_text() -> str:
+    stats = await get_stats()
+    return (
+        "📊 <b>Statistika</b>\n\n"
+        f"👥 Jami foydalanuvchilar: <b>{stats['total_users']}</b>\n"
+        f"🟢 Faol: <b>{stats['active_users']}</b>\n"
+        f"🔴 Bloklaganlar: <b>{stats['blocked_users']}</b>\n"
+        f"🆕 Oxirgi 24 soat: <b>{stats['joined_24h']}</b>\n"
+        f"📅 Oxirgi 7 kun: <b>{stats['joined_7d']}</b>\n"
+        f"⬇️ Jami yuklamalar: <b>{stats['downloads']}</b>\n"
+        f"🎵 Musiqa: <b>{stats['downloads_music']}</b>\n"
+        f"🎬 Video: <b>{stats['downloads_video']}</b>\n"
+        f"🎤 Shazam: <b>{stats['downloads_shazam']}</b>\n"
+        f"🎵 Keshlangan treklar: <b>{stats['cached_tracks']}</b>\n"
+        f"🎬 Keshlangan mediyalar: <b>{stats['cached_media']}</b>"
+    )
+
+
 async def _show_broadcast_preview(bot: Bot, chat_id: int, state: FSMContext) -> bool:
     data = await state.get_data()
     bc_type = data.get("bc_type")
     bc_chat_id = data.get("bc_chat_id")
     bc_message_id = data.get("bc_message_id")
     if not bc_type or not bc_chat_id or not bc_message_id:
-        await bot.send_message(chat_id, "вќЊ Reklama xabari topilmadi. Qaytadan boshlang.")
+        await bot.send_message(chat_id, "❌ Reklama xabari topilmadi. Qaytadan boshlang.")
         return False
     buttons = data.get("bc_buttons") or []
     markup = _buttons_markup(buttons)
@@ -184,18 +255,18 @@ async def _show_broadcast_preview(bot: Bot, chat_id: int, state: FSMContext) -> 
         logger.warning("Broadcast preview failed: %s", exc)
         await bot.send_message(
             chat_id,
-            "вќЊ Reklama xabarini nusxalab bo'lmadi. Boshqa xabar yuborib ko'ring.",
+            "❌ Reklama xabarini nusxalab bo'lmadi. Boshqa xabar yuborib ko'ring.",
         )
         return False
     users = await get_user_ids(active_only=True)
     if bc_type == "forward" and buttons:
-        mode_text = "рџ“„ Nusxa (copy) вЂ” tugmalar uchun"
+        mode_text = "📄 Nusxa (copy) — tugmalar uchun"
     elif bc_type == "forward":
-        mode_text = "рџ”Ѓ Forward"
+        mode_text = "🔁 Forward"
     else:
-        mode_text = "рџ“„ Nusxa (copy)"
+        mode_text = "📄 Nusxa (copy)"
     text = (
-        "рџ“ў <b>Reklama ko'rinishi</b>\n\n"
+        "📣 <b>Reklama ko'rinishi</b>\n\n"
         f"Turi: <b>{mode_text}</b>\n"
         f"Qabul qiluvchilar: <b>{len(users)}</b>\n"
         f"Tugmalar: <b>{len(buttons)}</b>\n\n"
@@ -220,7 +291,66 @@ def _sqlite_backup(source: Path, target: Path) -> None:
 @router.message(Command("admin"))
 async def admin_command(message: Message, state: FSMContext) -> None:
     await state.clear()
+    auto_on = str(await get_setting("auto_broadcast_mode", "0") or "0") == "1"
+    await message.answer(
+        ADMIN_PANEL_TEXT,
+        reply_markup=admin_panel_keyboard(),
+    )
+    await message.answer("Admin menyu:", reply_markup=admin_reply_keyboard(auto_on=auto_on))
+
+
+@router.message(F.text == ADMIN_TEXT_PANEL)
+async def admin_reply_panel(message: Message, state: FSMContext) -> None:
+    await state.clear()
     await message.answer(ADMIN_PANEL_TEXT, reply_markup=admin_panel_keyboard())
+
+
+@router.message(F.text == ADMIN_TEXT_STATS)
+async def admin_reply_stats(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    auto_on = str(await get_setting("auto_broadcast_mode", "0") or "0") == "1"
+    await message.answer(await _stats_text(), reply_markup=admin_reply_keyboard(auto_on=auto_on))
+
+
+@router.message(F.text == ADMIN_TEXT_AUTO_OFF)
+async def admin_auto_on(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await set_setting("auto_broadcast_mode", "1")
+    await message.answer(
+        "🔴 <b>Avto-Rassilka yoqildi.</b>\n\nEndi yozgan har qanday xabaringiz darhol hammaga ketadi.",
+        reply_markup=admin_reply_keyboard(auto_on=True),
+    )
+
+
+@router.message(F.text == ADMIN_TEXT_AUTO_ON)
+async def admin_auto_off(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await set_setting("auto_broadcast_mode", "0")
+    await message.answer(
+        "🟢 <b>Avto-Rassilka o'chirildi.</b>\n\nEndi botdan odatiy rejimda foydalanishingiz mumkin.",
+        reply_markup=admin_reply_keyboard(auto_on=False),
+    )
+
+
+@router.message(F.text == ADMIN_TEXT_BROADCAST_MENU)
+async def admin_reply_broadcast_menu(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    await state.set_state(BroadcastStates.waiting_message)
+    await state.update_data(bc_type="copy", bc_buttons=[], bc_instant="1")
+    await message.answer(
+        "📢 <b>Xabaringizni yuboring — darhol hammaga ketadi:</b>",
+        reply_markup=cancel_to_admin_keyboard(),
+    )
+
+
+@router.message(F.text == ADMIN_TEXT_CANCEL)
+async def admin_reply_cancel(message: Message, state: FSMContext) -> None:
+    await state.clear()
+    auto_on = str(await get_setting("auto_broadcast_mode", "0") or "0") == "1"
+    await message.answer(
+        "❌ Bekor qilindi.",
+        reply_markup=admin_reply_keyboard(auto_on=auto_on),
+    )
 
 
 @router.callback_query(F.data == "adm:home")
@@ -233,29 +363,61 @@ async def admin_home(callback: CallbackQuery, state: FSMContext) -> None:
 @router.callback_query(F.data == "adm:stats")
 async def admin_stats(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
-    stats = await get_stats()
-    text = (
-        "рџ“Љ <b>Statistika</b>\n\n"
-        f"рџ‘Ґ Jami foydalanuvchilar: <b>{stats['total_users']}</b>\n"
-        f"рџџў Faol: <b>{stats['active_users']}</b>\n"
-        f"рџ”ґ Bloklaganlar: <b>{stats['blocked_users']}</b>\n"
-        f"рџ†• Oxirgi 24 soat: <b>{stats['joined_24h']}</b>\n"
-        f"рџ“… Oxirgi 7 kun: <b>{stats['joined_7d']}</b>\n"
-        f"в¬‡пёЏ Jami yuklamalar: <b>{stats['downloads']}</b>\n"
-        f"рџЋµ Keshlangan treklar: <b>{stats['cached_tracks']}</b>"
-    )
-    await _edit(callback, text, back_to_admin_keyboard())
+    await _edit(callback, await _stats_text(), back_to_admin_keyboard())
     await callback.answer()
+
+
+@router.callback_query(F.data == "adm:promo")
+async def admin_promo(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    enabled = str(await get_setting("hourly_promo_enabled", "1") or "1") == "1"
+    text = (
+        "⏰ <b>Soatlik reklama</b>\n\n"
+        f"Holat: <b>{'ON' if enabled else 'OFF'}</b>\n\n"
+        "Har 1 soatda faol foydalanuvchilarga reklama xizmati e'loni yuboriladi."
+    )
+    await _edit(callback, text, promo_keyboard(enabled))
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:promo:toggle")
+async def admin_promo_toggle(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    current = str(await get_setting("hourly_promo_enabled", "1") or "1") == "1"
+    new_value = "0" if current else "1"
+    await set_setting("hourly_promo_enabled", new_value)
+    enabled = new_value == "1"
+    text = (
+        "⏰ <b>Soatlik reklama</b>\n\n"
+        f"Holat: <b>{'ON' if enabled else 'OFF'}</b>\n\n"
+        "Har 1 soatda faol foydalanuvchilarga reklama xizmati e'loni yuboriladi."
+    )
+    await _edit(callback, text, promo_keyboard(enabled))
+    await callback.answer("Saqlandi ✅")
+
+
+@router.callback_query(F.data == "adm:promo:test")
+async def admin_promo_test(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await callback.answer("🧪 Test yuborilmoqda...")
+    result = await send_hourly_promo(callback.bot, only_admin=True)
+    enabled = str(await get_setting("hourly_promo_enabled", "1") or "1") == "1"
+    text = (
+        "🧪 <b>Soatlik reklama testi</b>\n\n"
+        f"Yuborildi: <b>{result['sent']}</b>\n"
+        f"Xatolik: <b>{result['failed']}</b>"
+    )
+    await _edit(callback, text, promo_keyboard(enabled))
 
 
 @router.callback_query(F.data == "adm:bc")
 async def admin_broadcast_menu(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     text = (
-        "рџ“ў <b>Hammaga xabar yuborish</b>\n\n"
+        "📢 <b>Hammaga xabar yuborish</b>\n\n"
         "Reklama turini tanlang:\n\n"
-        "рџ“„ <b>Nusxa</b> вЂ” forwarded yozuvisiz toza reklama.\n"
-        "рџ”Ѓ <b>Forward</b> вЂ” prosmotr yig'ish uchun."
+        "📄 <b>Nusxa</b> — forwarded yozuvisiz toza reklama.\n"
+        "🔁 <b>Forward</b> — prosmotr yig'ish uchun."
     )
     await _edit(callback, text, broadcast_type_keyboard())
     await callback.answer()
@@ -266,9 +428,9 @@ async def admin_broadcast_type(callback: CallbackQuery, state: FSMContext) -> No
     mode = "forward" if callback.data == "adm:bc:fwd" else "copy"
     await state.clear()
     await state.set_state(BroadcastStates.waiting_message)
-    await state.update_data(bc_type=mode, bc_buttons=[])
+    await state.update_data(bc_type=mode, bc_buttons=[], bc_instant="0")
     text = (
-        "рџ“ў <b>Reklama xabarini yuboring</b>\n\n"
+        "📢 <b>Reklama xabarini yuboring</b>\n\n"
         "Matn, rasm, video yoki audio yuborishingiz mumkin. "
         "Xabar qabul qilingach, tugmalar so'raladi."
     )
@@ -277,11 +439,32 @@ async def admin_broadcast_type(callback: CallbackQuery, state: FSMContext) -> No
 
 
 @router.message(StateFilter(BroadcastStates.waiting_message))
-async def admin_broadcast_receive(message: Message, state: FSMContext) -> None:
+async def admin_broadcast_receive(message: Message, state: FSMContext, bot: Bot) -> None:
     data = await state.get_data()
     if not data.get("bc_type"):
         await state.clear()
-        await message.answer("вќЊ Reklama turi topilmadi. Qaytadan boshlang.")
+        await message.answer("❌ Reklama turi topilmadi. Qaytadan boshlang.")
+        return
+    if str(data.get("bc_instant") or "0") == "1":
+        await state.clear()
+        user_ids = await get_user_ids(active_only=True)
+        if not user_ids:
+            await message.answer("❌ Foydalanuvchilar topilmadi.")
+            return
+        wait_message = await message.answer("⏳")
+        try:
+            result = await copy_message_to_users(
+                bot=bot,
+                user_ids=user_ids,
+                from_chat_id=message.chat.id,
+                message_id=message.message_id,
+            )
+            await message.answer(
+                f"✅ Xabar {result['sent']} ta foydalanuvchiga yetkazildi!",
+                reply_markup=admin_reply_keyboard(auto_on=False),
+            )
+        finally:
+            await safe_delete(wait_message)
         return
     await state.update_data(
         bc_chat_id=message.chat.id,
@@ -289,10 +472,10 @@ async def admin_broadcast_receive(message: Message, state: FSMContext) -> None:
     )
     await state.set_state(BroadcastStates.waiting_buttons)
     text = (
-        "рџ”— <b>Inline tugmalar</b>\n\n"
+        "🔗 <b>Inline tugmalar</b>\n\n"
         "Xabar ostiga tugma qo'shish uchun quyidagi formatda yuboring:\n\n"
         "<code>Tugma matni - https://t.me/kanal</code>\n\n"
-        "Har bir qator вЂ” alohida tugma. "
+        "Har bir qator — alohida tugma. "
         "Tugmasiz davom etish uchun pastdagi tugmani bosing."
     )
     await message.answer(text, reply_markup=broadcast_buttons_prompt_keyboard())
@@ -301,11 +484,11 @@ async def admin_broadcast_receive(message: Message, state: FSMContext) -> None:
 @router.callback_query(F.data == "adm:bc:nobtn")
 async def admin_broadcast_no_buttons(callback: CallbackQuery, state: FSMContext) -> None:
     if await state.get_state() != BroadcastStates.waiting_buttons.state:
-        await callback.answer("вќЊ Bu qadam eskirgan.", show_alert=True)
+        await callback.answer("❌ Bu qadam eskirgan.", show_alert=True)
         return
     await state.update_data(bc_buttons=[])
     await callback.answer()
-    await _edit(callback, "вЏі Ko'rinish tayyorlanmoqda...")
+    await _edit(callback, "⏳ Ko'rinish tayyorlanmoqda...")
     await _show_broadcast_preview(callback.bot, callback.from_user.id, state)
 
 
@@ -314,40 +497,40 @@ async def admin_broadcast_buttons(message: Message, state: FSMContext) -> None:
     try:
         buttons = parse_button_lines(message.text or "")
     except ValueError as exc:
-        await message.answer(f"вќЊ {esc(exc)}")
+        await message.answer(f"❌ {esc(exc)}")
         return
     await state.update_data(
         bc_buttons=[{"text": text, "url": url} for text, url in buttons]
     )
-    await message.answer("вЏі Ko'rinish tayyorlanmoqda...")
+    await message.answer("⏳ Ko'rinish tayyorlanmoqda...")
     await _show_broadcast_preview(message.bot, message.chat.id, state)
 
 
 @router.message(StateFilter(BroadcastStates.waiting_buttons))
 async def admin_broadcast_buttons_wrong(message: Message) -> None:
     await message.answer(
-        "вќЊ Matn yuboring yoki <b>вЏ­ Tugmasiz davom etish</b> tugmasini bosing."
+        "❌ Matn yuboring yoki <b>⏭ Tugmasiz davom etish</b> tugmasini bosing."
     )
 
 
 @router.callback_query(F.data == "adm:bc:go")
 async def admin_broadcast_go(callback: CallbackQuery, state: FSMContext) -> None:
     if await state.get_state() != BroadcastStates.preview.state:
-        await callback.answer("вќЊ Bu qadam eskirgan.", show_alert=True)
+        await callback.answer("❌ Bu qadam eskirgan.", show_alert=True)
         return
     data = await state.get_data()
     bc_type = data.get("bc_type")
     bc_chat_id = data.get("bc_chat_id")
     bc_message_id = data.get("bc_message_id")
     if not bc_type or not bc_chat_id or not bc_message_id:
-        await callback.answer("вќЊ Reklama topilmadi.", show_alert=True)
+        await callback.answer("❌ Reklama topilmadi.", show_alert=True)
         await state.clear()
         return
     user_ids = await get_user_ids(active_only=True)
     if not user_ids:
-        await callback.answer("вќЊ Foydalanuvchilar yo'q.", show_alert=True)
+        await callback.answer("❌ Foydalanuvchilar yo'q.", show_alert=True)
         await state.clear()
-        await _edit(callback, "вќЊ Foydalanuvchilar topilmadi.", back_to_admin_keyboard())
+        await _edit(callback, "❌ Foydalanuvchilar topilmadi.", back_to_admin_keyboard())
         return
     await callback.answer("Yuborish boshlandi...")
     await state.clear()
@@ -355,23 +538,23 @@ async def admin_broadcast_go(callback: CallbackQuery, state: FSMContext) -> None
 
     async def progress(index: int, total: int, sent: int, blocked: int, failed: int) -> None:
         text = (
-            "вЏі <b>Rassilka davom etmoqda...</b>\n\n"
-            f"рџ“Ё {index}/{total}\n"
-            f"вњ… Yuborildi: {sent}\n"
-            f"рџљ« Bloklagan: {blocked}\n"
-            f"вќЊ Xatolik: {failed}"
+            "⏳ <b>Rassilka davom etmoqda...</b>\n\n"
+            f"📨 {index}/{total}\n"
+            f"✅ Yuborildi: {sent}\n"
+            f"🚫 Bloklagan: {blocked}\n"
+            f"❌ Xatolik: {failed}"
         )
         if callback.message is not None:
             try:
                 await callback.message.edit_text(text)
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Broadcast progress edit failed: %s", exc)
 
     if callback.message is not None:
         try:
-            await callback.message.edit_text("вЏі <b>Rassilka boshlandi...</b>")
-        except Exception:
-            pass
+            await callback.message.edit_text("⏳ <b>Rassilka boshlandi...</b>")
+        except Exception as exc:
+            logger.debug("Broadcast start edit failed: %s", exc)
 
     result = await run_broadcast(
         bot=callback.bot,
@@ -382,20 +565,19 @@ async def admin_broadcast_go(callback: CallbackQuery, state: FSMContext) -> None
         reply_markup=markup,
         progress=progress,
     )
-    await state.clear()
     final_text = (
-        "вњ… <b>Rassilka yakunlandi</b>\n\n"
-        f"рџ‘Ґ Jami: <b>{result['total']}</b>\n"
-        f"вњ… Yuborildi: <b>{result['sent']}</b>\n"
-        f"рџљ« Bloklagan: <b>{result['blocked']}</b>\n"
-        f"вќЊ Xatolik: <b>{result['failed']}</b>"
+        "✅ <b>Rassilka yakunlandi</b>\n\n"
+        f"👥 Jami: <b>{result['total']}</b>\n"
+        f"✅ Yuborildi: <b>{result['sent']}</b>\n"
+        f"🚫 Bloklagan: <b>{result['blocked']}</b>\n"
+        f"❌ Xatolik: <b>{result['failed']}</b>"
     )
     if callback.message is not None:
         try:
             await callback.message.edit_text(final_text, reply_markup=back_to_admin_keyboard())
             return
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Broadcast final edit failed: %s", exc)
     await callback.bot.send_message(
         callback.from_user.id,
         final_text,
@@ -406,7 +588,7 @@ async def admin_broadcast_go(callback: CallbackQuery, state: FSMContext) -> None
 @router.callback_query(F.data == "adm:bc:cancel")
 async def admin_broadcast_cancel(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
-    await _edit(callback, "вќЊ Rassilka bekor qilindi.", back_to_admin_keyboard())
+    await _edit(callback, "❌ Rassilka bekor qilindi.", back_to_admin_keyboard())
     await callback.answer()
 
 
@@ -425,10 +607,9 @@ async def admin_subscriptions(callback: CallbackQuery, state: FSMContext) -> Non
 async def admin_subscription_add(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
     text = (
-        "рџ”ђ <b>Kanal qo'shish</b>\n\n"
-        "рџ“ў <b>Telegram kanal</b> вЂ” a'zolik tekshiriladi.\n"
-        "рџ”— <b>Havolali homiy tugma</b> вЂ” Instagram yoki tashqi havola, "
-        "tekshiruvsiz."
+        "🔐 <b>Kanal / Guruh / Link qo'shish</b>\n\n"
+        "📢 <b>Telegram kanal/guruh</b> — a'zolik jonli tekshiriladi.\n"
+        "🔗 <b>Havolali homiy tugma</b> — Instagram yoki tashqi havola, tekshiruvsiz."
     )
     await _edit(callback, text, subscription_type_keyboard())
     await callback.answer()
@@ -438,14 +619,19 @@ async def admin_subscription_add(callback: CallbackQuery, state: FSMContext) -> 
 async def admin_subscription_add_telegram(callback: CallbackQuery, state: FSMContext) -> None:
     channels = await get_channels()
     if len(channels) >= 15:
-        await callback.answer("вќЊ Ko'pi bilan 15 ta kanal qo'shish mumkin.", show_alert=True)
+        await callback.answer("❌ Ko'pi bilan 15 ta majburiy obuna qo'shish mumkin.", show_alert=True)
         return
     await state.clear()
     await state.set_state(SubscriptionStates.waiting_chat)
     text = (
-        "рџ“ў <b>Telegram kanal qo'shish</b>\n\n"
-        "Kanal username (@kanal) yoki <code>-100...</code> ID sini yuboring.\n\n"
-        "вљ пёЏ Bot kanalda admin bo'lishi shart."
+        "📢 <b>Telegram kanal/guruh qo'shish</b>\n\n"
+        "Quyidagilardan birini yuboring:\n"
+        "• <code>@username</code>\n"
+        "• <code>https://t.me/username</code>\n"
+        "• <code>-100...</code> ID\n"
+        "• kanal/guruhdan forward xabar\n"
+        "• yopiq link yoki tashqi havola\n\n"
+        "Bot admin bo'lgan joy avtomatik tekshiruvli qo'shiladi."
     )
     await _edit(callback, text, cancel_to_admin_keyboard())
     await callback.answer()
@@ -455,12 +641,12 @@ async def admin_subscription_add_telegram(callback: CallbackQuery, state: FSMCon
 async def admin_subscription_add_link(callback: CallbackQuery, state: FSMContext) -> None:
     channels = await get_channels()
     if len(channels) >= 15:
-        await callback.answer("вќЊ Ko'pi bilan 15 ta kanal qo'shish mumkin.", show_alert=True)
+        await callback.answer("❌ Ko'pi bilan 15 ta majburiy obuna qo'shish mumkin.", show_alert=True)
         return
     await state.clear()
     await state.set_state(SubscriptionStates.waiting_link_button)
     text = (
-        "рџ”— <b>Havolali homiy tugma</b>\n\n"
+        "🔗 <b>Havolali homiy tugma</b>\n\n"
         "Quyidagi formatda yuboring:\n\n"
         "<code>Tugma matni - https://instagram.com/...</code>\n\n"
         "Bu tugma obuna ro'yxatida ko'rinadi, lekin a'zolik tekshirilmaydi."
@@ -469,56 +655,106 @@ async def admin_subscription_add_link(callback: CallbackQuery, state: FSMContext
     await callback.answer()
 
 
-@router.message(StateFilter(SubscriptionStates.waiting_chat), F.text)
+async def _add_external_link(message: Message, state: FSMContext, title: str, url: str) -> None:
+    channels = await get_channels()
+    if any(channel.url == url for channel in channels):
+        await message.answer("❌ Bu havola allaqachon qo'shilgan.")
+        return
+    await add_channel(
+        title=title[:255],
+        url=url,
+        chat_id=None,
+        chat_type="link",
+        check_member=False,
+    )
+    await bump_sub_version()
+    await state.clear()
+    channels = await get_channels()
+    known_chats = await get_known_chats()
+    added_ids = {str(channel.chat_id) for channel in channels if channel.chat_id}
+    await message.answer(
+        f"✅ <b>{esc(title)}</b> qo'shildi.\n\n{_subscriptions_text(channels, known_chats)}",
+        reply_markup=subscription_manage_keyboard(channels, known_chats, added_ids),
+    )
+
+
+@router.message(StateFilter(SubscriptionStates.waiting_chat))
 async def admin_subscription_chat(message: Message, state: FSMContext, bot: Bot) -> None:
-    reference = _normalize_chat_reference(message.text or "")
-    if not reference:
-        await message.answer(
-            "вќЊ Noto'g'ri format. @username yoki <code>-100...</code> ID yuboring."
+    forwarded_chat = getattr(message, "forward_from_chat", None)
+    if forwarded_chat is not None:
+        known = await _save_known(bot, forwarded_chat)
+        try:
+            member = await bot.get_chat_member(forwarded_chat.id, bot.id)
+            bot_is_admin = member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR)
+        except Exception:
+            bot_is_admin = False
+        if not bot_is_admin:
+            url = known.invite_link or (f"https://t.me/{known.username}" if known.username else f"https://t.me/c/{str(known.chat_id).removeprefix('-100')}")
+            await _add_external_link(message, state, known.title or str(known.chat_id), url)
+            return
+        await state.update_data(
+            pending_chat_id=str(forwarded_chat.id),
+            pending_title=str(known.title or forwarded_chat.id),
+            pending_username=known.username or "",
+            pending_chat_type=str(getattr(forwarded_chat, "type", "channel")),
         )
+        await state.set_state(SubscriptionStates.waiting_link)
+        await message.answer(
+            "🔗 <b>Ulanish havolasi</b>\n\nKanal/guruh havolasini yuboring. Avtomatik uchun <code>-</code> yuboring.",
+            reply_markup=cancel_to_admin_keyboard(),
+        )
+        return
+
+    raw_text = (message.text or "").strip()
+    lower_text = raw_text.lower()
+    if raw_text.startswith(("https://t.me/+", "http://t.me/+", "https://t.me/joinchat/", "http://t.me/joinchat/")):
+        host = urllib.parse.urlparse(raw_text).netloc or "Telegram link"
+        await _add_external_link(message, state, host, raw_text)
+        return
+    if raw_text.startswith(("http://", "https://")) and _normalize_chat_reference(raw_text) is None:
+        host = urllib.parse.urlparse(raw_text).netloc or "Havola"
+        await _add_external_link(message, state, host, raw_text)
+        return
+
+    reference = _normalize_chat_reference(raw_text)
+    if not reference:
+        await message.answer("❌ Noto'g'ri format. @username, https://t.me/username, -100... ID, forward xabar yoki havola yuboring.")
         return
     try:
         chat = await bot.get_chat(reference)
     except Exception as exc:
-        await message.answer(f"вќЊ Kanal topilmadi: <code>{esc(str(exc)[:200])}</code>")
+        await message.answer(f"❌ Kanal/guruh topilmadi: <code>{esc(str(exc)[:200])}</code>")
         return
-    if chat.type not in ("channel", "supergroup"):
-        await message.answer("вќЊ Bu kanal yoki supergroup emas.")
+    if chat.type not in ("channel", "supergroup", "group"):
+        await message.answer("❌ Bu kanal yoki guruh emas.")
         return
+    known = await _save_known(bot, chat)
     channels = await get_channels()
-    if any(channel.chat_id == str(chat.id) for channel in channels):
-        await message.answer("вќЊ Bu kanal allaqachon qo'shilgan.")
+    if any(str(channel.chat_id) == str(chat.id) for channel in channels):
+        await message.answer("❌ Bu joy allaqachon qo'shilgan.")
         return
     try:
         member = await bot.get_chat_member(chat.id, bot.id)
+        bot_is_admin = member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR)
     except Exception as exc:
-        await message.answer(
-            f"вќЊ Botning kanaldagi holatini tekshirib bo'lmadi: "
-            f"<code>{esc(str(exc)[:200])}</code>"
-        )
-        return
-    if member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
-        await message.answer(
-            "вќЊ Bot bu kanalda admin emas. Avval botni kanalga admin qilib qo'shing."
-        )
+        logger.debug("Bot admin check failed for %s: %s", chat.id, exc)
+        bot_is_admin = False
+    if not bot_is_admin:
+        url = known.invite_link or (f"https://t.me/{known.username}" if known.username else raw_text if raw_text.startswith("http") else str(chat.id))
+        await _add_external_link(message, state, known.title or str(chat.id), url)
         return
     await state.update_data(
         pending_chat_id=str(chat.id),
-        pending_title=chat.title or chat.username or str(chat.id),
-        pending_username=chat.username or "",
+        pending_title=str(known.title or chat.id),
+        pending_username=known.username or "",
+        pending_chat_type=str(chat.type),
     )
     await state.set_state(SubscriptionStates.waiting_link)
-    text = (
-        "рџ”— <b>Ulanish havolasi</b>\n\n"
-        "Kanalga olib boruvchi havolani yuboring.\n"
-        "Avtomatik yaratish uchun <code>-</code> yuboring."
+    await message.answer(
+        "🔗 <b>Ulanish havolasi</b>\n\nKanal/guruh havolasini yuboring. Avtomatik uchun <code>-</code> yuboring.",
+        reply_markup=cancel_to_admin_keyboard(),
     )
-    await message.answer(text, reply_markup=cancel_to_admin_keyboard())
-
-
-@router.message(StateFilter(SubscriptionStates.waiting_chat))
-async def admin_subscription_chat_wrong(message: Message) -> None:
-    await message.answer("вќЊ Matn yuboring: @username yoki -100... ID.")
+    _ = lower_text
 
 
 @router.message(StateFilter(SubscriptionStates.waiting_link), F.text)
@@ -527,9 +763,10 @@ async def admin_subscription_link(message: Message, state: FSMContext, bot: Bot)
     chat_id = str(data.get("pending_chat_id") or "")
     title = str(data.get("pending_title") or "")
     username = str(data.get("pending_username") or "")
+    chat_type = str(data.get("pending_chat_type") or "channel")
     if not chat_id or not title:
         await state.clear()
-        await message.answer("вќЊ Ma'lumotlar topilmadi. Qaytadan boshlang.")
+        await message.answer("❌ Ma'lumotlar topilmadi. Qaytadan boshlang.")
         return
     raw = (message.text or "").strip()
     invite_link = ""
@@ -538,38 +775,39 @@ async def admin_subscription_link(message: Message, state: FSMContext, bot: Bot)
             invite_link = f"https://t.me/{username}"
         else:
             try:
-                invite_link = await bot.export_chat_invite_link(int(chat_id))
+                invite_link = await bot.create_chat_invite_link(int(chat_id))
             except Exception as exc:
                 await message.answer(
-                    f"вќЊ Avtomatik havola yaratib bo'lmadi: "
+                    f"❌ Avtomatik havola yaratib bo'lmadi: "
                     f"<code>{esc(str(exc)[:200])}</code>\n\n"
-                    "Kanal havolasini qo'lda yuboring."
+                    "Kanal/guruh havolasini qo'lda yuboring."
                 )
                 return
     else:
         if not raw.startswith(("http://", "https://")):
-            await message.answer("вќЊ Havola http:// yoki https:// bilan boshlanishi kerak.")
+            await message.answer("❌ Havola http:// yoki https:// bilan boshlanishi kerak.")
             return
         invite_link = raw
     await add_channel(
-        kind="telegram",
         title=title,
+        url=invite_link,
         chat_id=chat_id,
-        username=username or None,
-        invite_link=invite_link,
-        check_enabled=True,
+        chat_type=chat_type,
+        check_member=True,
     )
     await state.clear()
     channels = await get_channels()
+    known_chats = await get_known_chats()
+    added_ids = {str(channel.chat_id) for channel in channels if channel.chat_id}
     await message.answer(
-        f"вњ… <b>{esc(title)}</b> kanali qo'shildi.\n\n{_subscriptions_text(channels)}",
-        reply_markup=subscription_manage_keyboard(channels),
+        f"✅ <b>{esc(title)}</b> qo'shildi.\n\n{_subscriptions_text(channels, known_chats)}",
+        reply_markup=subscription_manage_keyboard(channels, known_chats, added_ids),
     )
 
 
 @router.message(StateFilter(SubscriptionStates.waiting_link))
 async def admin_subscription_link_wrong(message: Message) -> None:
-    await message.answer("вќЊ Havola yuboring yoki avtomatik uchun <code>-</code> yuboring.")
+    await message.answer("❌ Havola yuboring yoki avtomatik uchun <code>-</code> yuboring.")
 
 
 @router.message(StateFilter(SubscriptionStates.waiting_link_button), F.text)
@@ -577,34 +815,54 @@ async def admin_subscription_link_button(message: Message, state: FSMContext) ->
     try:
         buttons = parse_button_lines(message.text or "")
     except ValueError as exc:
-        await message.answer(f"вќЊ {esc(exc)}")
+        await message.answer(f"❌ {esc(exc)}")
         return
     if len(buttons) != 1:
-        await message.answer("вќЊ Faqat bitta tugma kiriting.")
+        await message.answer("❌ Faqat bitta tugma kiriting.")
         return
     title, url = buttons[0]
-    channels = await get_channels()
-    if any(channel.invite_link == url for channel in channels):
-        await message.answer("вќЊ Bu havola allaqachon qo'shilgan.")
-        return
-    await add_channel(
-        kind="link",
-        title=title,
-        invite_link=url,
-        check_enabled=False,
-    )
-    await state.clear()
-    channels = await get_channels()
-    await message.answer(
-        f"вњ… <b>{esc(title)}</b> homiy tugmasi qo'shildi.\n\n{_subscriptions_text(channels)}",
-        reply_markup=subscription_manage_keyboard(channels),
-    )
+    await _add_external_link(message, state, title, url)
 
 
 @router.message(StateFilter(SubscriptionStates.waiting_link_button))
 async def admin_subscription_link_button_wrong(message: Message) -> None:
-    await message.answer(
-        "вќЊ Matn yuboring. Format: <code>Tugma matni - https://...</code>"
+    await message.answer("❌ Matn yuboring. Format: <code>Tugma matni - https://...</code>")
+
+
+@router.callback_query(F.data.startswith("adm:known:add:"))
+async def admin_known_add(callback: CallbackQuery, state: FSMContext) -> None:
+    chat_id = (callback.data or "").rsplit(":", 1)[-1]
+    known = await get_known_chat(chat_id)
+    if known is None:
+        await callback.answer("❌ Bu joy topilmadi.", show_alert=True)
+        return
+    channels = await get_channels()
+    if any(str(channel.chat_id) == str(known.chat_id) for channel in channels):
+        await callback.answer("❌ Bu joy allaqachon qo'shilgan.", show_alert=True)
+        return
+    url = known.invite_link
+    if not url:
+        try:
+            url = await callback.bot.create_chat_invite_link(int(known.chat_id))
+        except Exception as exc:
+            logger.debug("Known invite link failed: %s", exc)
+            url = f"https://t.me/{known.username}" if known.username else ""
+    if not url:
+        await callback.answer("❌ Havola yaratib bo'lmadi.", show_alert=True)
+        return
+    await add_channel(
+        title=known.title or known.chat_id,
+        url=url,
+        chat_id=str(known.chat_id),
+        chat_type=known.chat_type or "channel",
+        check_member=True,
+    )
+    await state.clear()
+    await callback.answer("✅ Qo'shildi")
+    await _show_subscription_list(
+        bot=callback.bot,
+        chat_id=callback.from_user.id,
+        callback=callback,
     )
 
 
@@ -614,11 +872,11 @@ async def admin_subscription_delete(callback: CallbackQuery, state: FSMContext) 
     try:
         channel_id = int(raw_id)
     except ValueError:
-        await callback.answer("вќЊ Noto'g'ri kanal.", show_alert=True)
+        await callback.answer("❌ Noto'g'ri kanal.", show_alert=True)
         return
     deleted = await delete_channel(channel_id)
     if not deleted:
-        await callback.answer("вќЊ Kanal topilmadi.", show_alert=True)
+        await callback.answer("❌ Kanal topilmadi.", show_alert=True)
         return
     await state.clear()
     await _show_subscription_list(
@@ -626,16 +884,16 @@ async def admin_subscription_delete(callback: CallbackQuery, state: FSMContext) 
         chat_id=callback.from_user.id,
         callback=callback,
     )
-    await callback.answer("вњ… O'chirildi")
+    await callback.answer("✅ O'chirildi")
 
 
 @router.callback_query(F.data == "adm:sign")
 async def admin_signature(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
-    signature = await get_setting(SETTING_SIGNATURE)
+    signature = await get_setting(SETTING_CAPTION_AD)
     shown = esc(signature) if signature else "o'rnatilmagan"
     text = (
-        "рџ“Њ <b>Reklama imzosi</b>\n\n"
+        "📌 <b>Reklama imzosi (Caption)</b>\n\n"
         f"Joriy imzo:\n<code>{shown}</code>\n\n"
         "Bu matn har bir yuklangan media ostiga qo'shiladi."
     )
@@ -649,7 +907,7 @@ async def admin_signature_set(callback: CallbackQuery, state: FSMContext) -> Non
     await state.set_state(SettingsStates.waiting_signature)
     await _edit(
         callback,
-        "вњЏпёЏ <b>Yangi imzo</b>\n\nImzo matnini yuboring (500 belgigacha).",
+        "✏️ <b>Yangi imzo</b>\n\nImzo matnini yuboring (500 belgigacha).",
         cancel_to_admin_keyboard(),
     )
     await callback.answer()
@@ -659,29 +917,29 @@ async def admin_signature_set(callback: CallbackQuery, state: FSMContext) -> Non
 async def admin_signature_receive(message: Message, state: FSMContext) -> None:
     signature = (message.text or "").strip()
     if not signature:
-        await message.answer("вќЊ Imzo bo'sh bo'lmasligi kerak.")
+        await message.answer("❌ Imzo bo'sh bo'lmasligi kerak.")
         return
     if len(signature) > 500:
-        await message.answer("вќЊ Imzo 500 belgidan oshmasligi kerak.")
+        await message.answer("❌ Imzo 500 belgidan oshmasligi kerak.")
         return
-    await set_setting(SETTING_SIGNATURE, signature)
+    await set_setting(SETTING_CAPTION_AD, signature)
     await state.clear()
     await message.answer(
-        "вњ… Reklama imzosi saqlandi.",
+        "✅ Reklama imzosi saqlandi.",
         reply_markup=back_to_admin_keyboard(),
     )
 
 
 @router.message(StateFilter(SettingsStates.waiting_signature))
 async def admin_signature_wrong(message: Message) -> None:
-    await message.answer("вќЊ Imzo matnini yuboring.")
+    await message.answer("❌ Imzo matnini yuboring.")
 
 
 @router.callback_query(F.data == "adm:sign:clear")
 async def admin_signature_clear(callback: CallbackQuery, state: FSMContext) -> None:
     await state.clear()
-    await delete_setting(SETTING_SIGNATURE)
-    await _edit(callback, "рџ—‘ Reklama imzosi o'chirildi.", back_to_admin_keyboard())
+    await delete_setting(SETTING_CAPTION_AD)
+    await _edit(callback, "🗑 Reklama imzosi o'chirildi.", back_to_admin_keyboard())
     await callback.answer()
 
 
@@ -697,7 +955,7 @@ async def admin_cookies_update(callback: CallbackQuery, state: FSMContext) -> No
     await state.clear()
     await state.set_state(SettingsStates.waiting_cookies)
     text = (
-        "рџЌЄ <b>cookies.txt yangilash</b>\n\n"
+        "🍪 <b>cookies.txt yangilash</b>\n\n"
         "Netscape formatidagi <code>.txt</code> faylni hujjat sifatida yuboring.\n"
         "Fayl hajmi 5 MB dan oshmasligi kerak."
     )
@@ -712,39 +970,39 @@ async def admin_cookies_receive(message: Message, state: FSMContext, bot: Bot) -
         return
     filename = (document.file_name or "").lower()
     if not filename.endswith(".txt"):
-        await message.answer("вќЊ Faqat .txt fayl yuboring.")
+        await message.answer("❌ Faqat .txt fayl yuboring.")
         return
     if (document.file_size or 0) > 5 * 1024 * 1024:
-        await message.answer("вќЊ Fayl hajmi 5 MB dan oshmasligi kerak.")
+        await message.answer("❌ Fayl hajmi 5 MB dan oshmasligi kerak.")
         return
     try:
         with tempfile.TemporaryDirectory(prefix="melody-cookies-") as directory:
             temp_path = Path(directory) / "cookies.txt"
             await bot.download(document, destination=temp_path)
             if not temp_path.exists() or temp_path.stat().st_size == 0:
-                await message.answer("вќЊ Fayl bo'sh.")
+                await message.answer("❌ Fayl bo'sh.")
                 return
             data = temp_path.read_bytes()
             if b"\x00" in data:
-                await message.answer("вќЊ Fayl matn formatida emas.")
+                await message.answer("❌ Fayl matn formatida emas.")
                 return
             staging = _config.project_root / "cookies.txt.new"
             staging.write_bytes(data)
             os.replace(staging, _config.cookies_path)
     except Exception as exc:
         logger.exception("Cookies update failed: %s", exc)
-        await message.answer("вќЊ cookies.txt faylini saqlashda xatolik yuz berdi.")
+        await message.answer("❌ cookies.txt faylini saqlashda xatolik yuz berdi.")
         return
     await state.clear()
     await message.answer(
-        "вњ… cookies.txt yangilandi.\n\n" + _cookies_status_text(),
+        "✅ cookies.txt yangilandi.\n\n" + _cookies_status_text(),
         reply_markup=back_to_admin_keyboard(),
     )
 
 
 @router.message(StateFilter(SettingsStates.waiting_cookies))
 async def admin_cookies_wrong(message: Message) -> None:
-    await message.answer("вќЊ cookies.txt faylini <code>.txt</code> hujjat sifatida yuboring.")
+    await message.answer("❌ cookies.txt faylini <code>.txt</code> hujjat sifatida yuboring.")
 
 
 @router.callback_query(F.data == "adm:backup")
@@ -753,30 +1011,38 @@ async def admin_backup(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer("Zahira tayyorlanmoqda...")
     wait_message = None
     if callback.message is not None:
-        wait_message = await callback.message.answer("вЏі")
+        wait_message = await callback.message.answer("⏳")
     try:
         with tempfile.TemporaryDirectory(prefix="melody-backup-") as directory:
             workdir = Path(directory)
             users = await get_user_rows()
             csv_path = workdir / "users.csv"
             fieldnames = [
-                "id",
+                "user_id",
+                "full_name",
                 "username",
-                "first_name",
-                "last_name",
                 "is_active",
-                "joined_at",
-                "last_seen_at",
+                "verified_sub_version",
+                "created_at",
             ]
             with csv_path.open("w", newline="", encoding="utf-8-sig") as handle:
                 writer = csv.DictWriter(handle, fieldnames=fieldnames)
                 writer.writeheader()
                 for row in users:
-                    writer.writerow(row)
+                    writer.writerow(
+                        {
+                            "user_id": row.get("user_id", row.get("id", "")),
+                            "full_name": row.get("full_name", ""),
+                            "username": row.get("username", ""),
+                            "is_active": row.get("is_active", ""),
+                            "verified_sub_version": row.get("verified_sub_version", ""),
+                            "created_at": row.get("created_at", row.get("joined_at", "")),
+                        }
+                    )
 
             db_path = sqlite_database_path()
             if db_path is not None and db_path.exists():
-                await asyncio.to_thread(_sqlite_backup, db_path, workdir / "database.db")
+                await _sqlite_backup_async(db_path, workdir / "database.db")
             else:
                 dump = await dump_all_tables()
                 (workdir / "database.json").write_text(
@@ -796,9 +1062,9 @@ async def admin_backup(callback: CallbackQuery, state: FSMContext) -> None:
                 chat_id=callback.from_user.id,
                 document=FSInputFile(zip_path),
                 caption=(
-                    "рџ’ѕ <b>Baza zahirasi</b>\n\n"
-                    f"рџ‘Ґ Foydalanuvchilar: <b>{len(users)}</b>\n"
-                    f"рџ“¦ Hajm: <b>{human_size(zip_path.stat().st_size)}</b>"
+                    "💾 <b>Baza zahirasi</b>\n\n"
+                    f"👥 Foydalanuvchilar: <b>{len(users)}</b>\n"
+                    f"📦 Hajm: <b>{human_size(zip_path.stat().st_size)}</b>"
                 ),
             )
     except Exception as exc:
@@ -806,14 +1072,45 @@ async def admin_backup(callback: CallbackQuery, state: FSMContext) -> None:
         try:
             await callback.bot.send_message(
                 callback.from_user.id,
-                "вќЊ Zahira yaratishda xatolik yuz berdi.",
+                "❌ Zahira yaratishda xatolik yuz berdi.",
             )
-        except Exception:
-            pass
+        except Exception as exc2:
+            logger.debug("Backup error notify failed: %s", exc2)
     finally:
         await safe_delete(wait_message)
 
 
+async def _sqlite_backup_async(source: Path, target: Path) -> None:
+    def _copy() -> None:
+        _sqlite_backup(source, target)
+
+    import asyncio
+
+    await asyncio.to_thread(_copy)
+
+
+@router.message(StateFilter(None), AutoBroadcastFilter())
+async def admin_auto_broadcast(message: Message, bot: Bot) -> None:
+    user_ids = await get_user_ids(active_only=True)
+    if not user_ids:
+        await message.answer("❌ Foydalanuvchilar topilmadi.")
+        return
+    try:
+        result = await copy_message_to_users(
+            bot=bot,
+            user_ids=user_ids,
+            from_chat_id=message.chat.id,
+            message_id=message.message_id,
+        )
+        await message.answer(
+            f"✅ Xabar {result['sent']} ta foydalanuvchiga yetkazildi!",
+            reply_markup=admin_reply_keyboard(auto_on=True),
+        )
+    except Exception as exc:
+        logger.exception("Auto broadcast failed: %s", exc)
+        await message.answer("❌ Avto-rassilka xatosi yuz berdi.")
+
+
 @router.callback_query(F.data.startswith("adm:"))
 async def admin_unknown(callback: CallbackQuery) -> None:
-    await callback.answer("вќЊ Noma'lum bo'lim.", show_alert=True)
+    await callback.answer("❌ Noma'lum bo'lim.", show_alert=True)
