@@ -1,0 +1,8 @@
+.env
+data/
+downloads/
+cookies.txt
+__pycache__/
+*.pyc
+bot.db
+.git

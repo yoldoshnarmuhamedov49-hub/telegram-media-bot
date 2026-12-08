@@ -1,0 +1,12 @@
+.env
+.env.local
+*.db
+*.db-*
+data/
+downloads/
+cookies.txt
+__pycache__/
+*.pyc
+.pytest_cache/
+bot.db
+*.log
