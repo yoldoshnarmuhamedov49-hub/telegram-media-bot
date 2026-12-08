@@ -70,7 +70,10 @@ def create_web_app(
     return app
 
 
-async def _resolve_external_base(bot: Bot | None, config: Config | None) -> str | None:
+DEFAULT_EXTERNAL_BASE = "https://melody-music-station-bot.onrender.com"
+
+
+async def _resolve_external_base(bot: Bot | None, config: Config | None) -> str:
     if config is not None and config.webhook_base_url:
         return config.webhook_base_url.rstrip("/")
     env_base = (os.getenv("RENDER_EXTERNAL_URL") or os.getenv("WEBHOOK_URL") or "").strip()
@@ -85,7 +88,7 @@ async def _resolve_external_base(bot: Bot | None, config: Config | None) -> str 
                 return url.rstrip("/")
         except Exception as exc:
             logger.debug("Webhook info resolve failed: %s", exc)
-    return None
+    return DEFAULT_EXTERNAL_BASE
 
 
 async def keep_alive_loop(bot: Bot | None = None, config: Config | None = None) -> None:

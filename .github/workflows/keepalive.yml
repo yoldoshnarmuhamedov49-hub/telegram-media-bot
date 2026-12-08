@@ -2,14 +2,27 @@ name: Keep Render Alive
 
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    - cron: "*/5 * * * *"
   workflow_dispatch:
+
+concurrency:
+  group: render-keepalive
+  cancel-in-progress: true
 
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Ping Render Health Endpoint
         run: |
-          curl -fsSL -A "Mozilla/5.0" -H "Cache-Control: no-cache" \
-            "https://melody-music-station-bot.onrender.com/health?ts=$(date +%s)"
+          set -euo pipefail
+          ping_health() {
+            curl -fsSL -H "Cache-Control: no-cache" "https://melody-music-station-bot.onrender.com/health?src=gha&ts=$(date +%s)"
+            echo
+          }
+          ping_health
+          for i in 1 2 3; do
+            sleep 210
+            ping_health
+          done
