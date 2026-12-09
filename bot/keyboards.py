@@ -210,7 +210,7 @@ def subscription_manage_keyboard(
             [
                 InlineKeyboardButton(
                     text=label,
-                    callback_data=f"adm:sub:del:{channel.id}",
+                    callback_data=f"adm:del_ch:{channel.id}",
                 )
             ]
         )
@@ -227,6 +227,7 @@ def subscription_manage_keyboard(
                     )
                 ]
             )
+    rows.append([InlineKeyboardButton(text="🗑 Barchasini tozalash", callback_data="adm:del_all")])
     rows.append([InlineKeyboardButton(text="➕ Kanal / Guruh qo'shish", callback_data="adm:sub:add:tg")])
     rows.append([InlineKeyboardButton(text="➕ Link qo'shish", callback_data="adm:sub:add:link")])
     rows.append([InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home")])

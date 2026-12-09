@@ -430,6 +430,29 @@ async def delete_channel(channel_id: int) -> bool:
         return True
 
 
+async def delete_all_channels() -> int:
+    async with session_scope() as session:
+        result = await session.execute(delete(Channel))
+        return int(result.rowcount or 0)
+
+
+async def update_channel_chat_id(
+    channel_row_id: int,
+    chat_id: str | int,
+    chat_type: str | None = None,
+    url: str | None = None,
+) -> None:
+    async with session_scope() as session:
+        channel = await session.get(Channel, int(channel_row_id))
+        if channel is None:
+            return
+        channel.chat_id = str(chat_id).strip()
+        if chat_type:
+            channel.chat_type = str(chat_type)
+        if url:
+            channel.url = url
+
+
 async def upsert_known_chat(
     *,
     chat_id: str | int,

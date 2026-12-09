@@ -139,8 +139,12 @@ async def check_subscription(callback: CallbackQuery, bot: Bot) -> None:
     channels = await get_channels()
     missing = await verify_subscription(bot, callback.from_user.id, channels)
     if missing:
+        missing_titles = ", ".join(channel.title for channel in missing[:3])
+        alert_text = "❌ Siz hali barcha guruh va kanallarga obuna bo'lmagansiz!"
+        if missing_titles:
+            alert_text += f"\nQolgan: {missing_titles}"
         await callback.answer(
-            "❌ Siz hali barcha guruh va kanallarga obuna bo'lmagansiz!",
+            alert_text,
             show_alert=True,
         )
         if callback.message is not None:

@@ -15,6 +15,7 @@ from bot.database import (
     get_user_verified_sub_version,
     has_join_request,
     set_verified_sub_version,
+    update_channel_chat_id,
 )
 from bot.models import Channel
 from bot.utils import esc
@@ -28,7 +29,7 @@ _ADMIN_NOTICE_INTERVAL = 3600.0
 def _member_status_value(member) -> str:
     status = getattr(member, "status", "")
     value = getattr(status, "value", status)
-    return str(value).lower()
+    return str(value).strip().lower()
 
 
 def _is_member(member) -> bool:
@@ -40,9 +41,14 @@ def _is_member(member) -> bool:
     return False
 
 
-def _reference_for_channel(channel: Channel) -> str | int | None:
-    if channel.chat_id:
-        return channel.chat_id
+def _is_bot_admin_member(member) -> bool:
+    return _member_status_value(member) in ("creator", "administrator")
+
+
+def channel_reference(channel: Channel) -> str | None:
+    chat_id = str(channel.chat_id or "").strip()
+    if chat_id:
+        return chat_id
     url = (channel.url or "").strip()
     if url.startswith("@"):
         return url
@@ -54,6 +60,17 @@ def _reference_for_channel(channel: Channel) -> str | int | None:
     if url.lstrip("-").isdigit():
         return url
     return None
+
+
+def _reference_for_channel(channel: Channel) -> str | None:
+    return channel_reference(channel)
+
+
+def _chat_ref_value(reference: str) -> str | int:
+    value = str(reference).strip()
+    if value.lstrip("-").isdigit():
+        return int(value)
+    return value
 
 
 async def _notify_admin_channel_error(bot: Bot, channel: Channel, error: str) -> None:
@@ -74,41 +91,72 @@ async def _notify_admin_channel_error(bot: Bot, channel: Channel, error: str) ->
         logger.debug("Admin subscription notice failed: %s", exc)
 
 
-async def get_missing_channels(
+def _is_skip_error(exc: Exception) -> bool:
+    message = str(exc).lower()
+    markers = (
+        "chat not found",
+        "bot is not a member",
+        "bot is not a member of the channel",
+        "not enough rights",
+        "member list is inaccessible",
+        "have no rights",
+        "chat_admin_required",
+        "user not found",
+        "bot was kicked",
+        "bot is kicked",
+    )
+    return any(marker in message for marker in markers)
+
+
+async def _resolve_channel_chat_ref(bot: Bot, channel: Channel) -> str | int | None:
+    reference = channel_reference(channel)
+    if reference is None:
+        return None
+    reference = str(reference).strip()
+    if reference.lstrip("-").isdigit():
+        return int(reference)
+    if reference.startswith("@"):
+        try:
+            chat = await bot.get_chat(reference)
+        except TelegramAPIError as exc:
+            await _notify_admin_channel_error(bot, channel, str(exc))
+            return None
+        except Exception as exc:
+            logger.warning("Channel resolve failed for %s: %s", channel.id, exc)
+            return None
+        resolved_id = str(chat.id)
+        chat_type = str(getattr(chat, "type", "") or channel.chat_type or "channel")
+        username = getattr(chat, "username", None)
+        url = f"https://t.me/{username}" if username else channel.url
+        try:
+            await update_channel_chat_id(channel.id, resolved_id, chat_type, url)
+            channel.chat_id = resolved_id
+            channel.chat_type = chat_type
+            if url:
+                channel.url = url
+        except Exception as exc:
+            logger.debug("Channel chat_id save failed for %s: %s", channel.id, exc)
+        return int(resolved_id)
+    return reference
+
+
+async def _missing_checked_channels(
     bot: Bot,
     user_id: int,
     channels: list[Channel],
-    force: bool = False,
 ) -> list[Channel]:
-    # force is kept for compatibility; checks are always live by design.
-    _ = force
-    sub_version = await get_sub_version()
-    verified_version = await get_user_verified_sub_version(user_id)
     missing: list[Channel] = []
     for channel in channels:
         if not channel.check_member:
-            if verified_version < sub_version:
-                missing.append(channel)
             continue
-        reference = _reference_for_channel(channel)
-        if reference is None:
+        chat_ref = await _resolve_channel_chat_ref(bot, channel)
+        if chat_ref is None:
             continue
-        chat_ref: str | int = int(reference) if str(reference).lstrip("-").isdigit() else str(reference)
         try:
-            member = await bot.get_chat_member(chat_ref, user_id)
+            member = await bot.get_chat_member(chat_ref, int(user_id))
         except TelegramAPIError as exc:
-            message = str(exc).lower()
-            skip_markers = (
-                "chat not found",
-                "bot is not a member",
-                "not enough rights",
-                "member list is inaccessible",
-                "have no rights",
-                "chat_admin_required",
-                "user not found",
-            )
-            if any(marker in message for marker in skip_markers):
-                if "user not found" not in message:
+            if _is_skip_error(exc):
+                if "user not found" not in str(exc).lower():
                     await _notify_admin_channel_error(bot, channel, str(exc))
                 continue
             logger.warning("Subscription check API error for channel %s: %s", channel.id, exc)
@@ -118,10 +166,56 @@ async def get_missing_channels(
             continue
         if _is_member(member):
             continue
-        if channel.chat_id and await has_join_request(channel.chat_id, user_id):
+        if channel.chat_id and await has_join_request(str(channel.chat_id).strip(), int(user_id)):
+            continue
+        if isinstance(chat_ref, int) and await has_join_request(str(chat_ref), int(user_id)):
             continue
         missing.append(channel)
     return missing
+
+
+def _external_missing(
+    channels: list[Channel],
+    verified_version: int,
+    sub_version: int,
+) -> list[Channel]:
+    if verified_version >= sub_version:
+        return []
+    return [channel for channel in channels if not channel.check_member]
+
+
+def _ordered_missing(channels: list[Channel], missing_ids: set[int]) -> list[Channel]:
+    return [channel for channel in channels if channel.id in missing_ids]
+
+
+async def get_missing_channels(
+    bot: Bot,
+    user_id: int,
+    channels: list[Channel],
+    force: bool = False,
+) -> list[Channel]:
+    _ = force
+    checked_missing = await _missing_checked_channels(bot, int(user_id), channels)
+    sub_version = await get_sub_version()
+    verified_version = await get_user_verified_sub_version(int(user_id))
+    external_missing = _external_missing(channels, verified_version, sub_version)
+    missing_ids = {channel.id for channel in checked_missing}
+    missing_ids.update(channel.id for channel in external_missing)
+    return _ordered_missing(channels, missing_ids)
+
+
+async def bot_is_admin_for_channel(bot: Bot, channel: Channel) -> bool | None:
+    if not channel.check_member:
+        return None
+    chat_ref = await _resolve_channel_chat_ref(bot, channel)
+    if chat_ref is None:
+        return None
+    try:
+        member = await bot.get_chat_member(chat_ref, bot.id)
+    except Exception as exc:
+        logger.debug("Bot admin status check failed for channel %s: %s", channel.id, exc)
+        return False
+    return _is_bot_admin_member(member)
 
 
 def missing_subscription_text(missing: Iterable[Channel]) -> str:
@@ -152,7 +246,6 @@ def missing_subscription_keyboard(missing: Iterable[Channel]) -> InlineKeyboardM
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-# Backward-compatible names used by older code paths.
 def subscription_text(missing: Iterable[Channel] | None = None) -> str:
     if missing is None:
         return (
@@ -168,8 +261,14 @@ def subscription_keyboard(channels: Iterable[Channel]) -> InlineKeyboardMarkup:
 
 
 async def verify_subscription(bot: Bot, user_id: int, channels: list[Channel]) -> list[Channel]:
-    missing = await get_missing_channels(bot, user_id, channels, force=True)
-    if not missing:
+    checked_missing = await _missing_checked_channels(bot, int(user_id), channels)
+    if not checked_missing:
         sub_version = await get_sub_version()
-        await set_verified_sub_version(user_id, sub_version)
-    return missing
+        await set_verified_sub_version(int(user_id), sub_version)
+        return []
+    sub_version = await get_sub_version()
+    verified_version = await get_user_verified_sub_version(int(user_id))
+    external_missing = _external_missing(channels, verified_version, sub_version)
+    missing_ids = {channel.id for channel in checked_missing}
+    missing_ids.update(channel.id for channel in external_missing)
+    return _ordered_missing(channels, missing_ids)

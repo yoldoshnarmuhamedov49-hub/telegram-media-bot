@@ -38,6 +38,7 @@ from bot.constants import (
 from bot.database import (
     add_channel,
     bump_sub_version,
+    delete_all_channels,
     delete_channel,
     delete_setting,
     dump_all_tables,
@@ -72,6 +73,7 @@ from bot.services.broadcast import (
     run_broadcast,
     send_hourly_promo,
 )
+from bot.services.subscriptions import bot_is_admin_for_channel
 from bot.states import BroadcastStates, SettingsStates, SubscriptionStates
 from bot.utils import esc, human_size, parse_button_lines, safe_delete, utcnow
 
@@ -125,7 +127,12 @@ def _buttons_markup(buttons: list[dict] | None) -> InlineKeyboardMarkup | None:
     return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
 
 
-def _subscriptions_text(channels: list, known_chats: list | None = None) -> str:
+def _subscriptions_text(
+    channels: list,
+    known_chats: list | None = None,
+    admin_statuses: dict[int, bool | None] | None = None,
+) -> str:
+    statuses = admin_statuses or {}
     lines = ["🔐 <b>Majburiy obunalar</b>", ""]
     if not channels:
         lines.append("Hozircha kanal/guruh/link qo'shilmagan.")
@@ -135,6 +142,8 @@ def _subscriptions_text(channels: list, known_chats: list | None = None) -> str:
             if not channel.check_member:
                 icon = "🔗"
             status = "✅ tekshiriladi" if channel.check_member else "tekshiruvsiz"
+            if channel.check_member and statuses.get(channel.id) is False:
+                status += " ⚠️ bot admin emas"
             lines.append(f"{index}. {icon} <b>{esc(channel.title)}</b> — {status}")
         lines.append("")
         lines.append("O'chirish uchun kanal tugmasini bosing.")
@@ -155,7 +164,11 @@ async def _show_subscription_list(
     channels = await get_channels()
     known_chats = await get_known_chats()
     added_ids = {str(channel.chat_id) for channel in channels if channel.chat_id}
-    text = _subscriptions_text(channels, known_chats)
+    admin_statuses: dict[int, bool | None] = {}
+    for channel in channels:
+        if channel.check_member:
+            admin_statuses[channel.id] = await bot_is_admin_for_channel(bot, channel)
+    text = _subscriptions_text(channels, known_chats, admin_statuses)
     markup = subscription_manage_keyboard(channels, known_chats, added_ids)
     if callback is not None:
         await _edit(callback, text, markup)
@@ -866,6 +879,21 @@ async def admin_known_add(callback: CallbackQuery, state: FSMContext) -> None:
     )
 
 
+@router.callback_query(F.data == "adm:del_all")
+async def admin_subscription_delete_all(callback: CallbackQuery, state: FSMContext) -> None:
+    deleted_count = await delete_all_channels()
+    if deleted_count:
+        await bump_sub_version()
+    await state.clear()
+    await callback.answer("O'chirildi!", show_alert=False)
+    await _show_subscription_list(
+        bot=callback.bot,
+        chat_id=callback.from_user.id,
+        callback=callback,
+    )
+
+
+@router.callback_query(F.data.startswith("adm:del_ch:"))
 @router.callback_query(F.data.startswith("adm:sub:del:"))
 async def admin_subscription_delete(callback: CallbackQuery, state: FSMContext) -> None:
     raw_id = (callback.data or "").rsplit(":", 1)[-1]
@@ -878,13 +906,14 @@ async def admin_subscription_delete(callback: CallbackQuery, state: FSMContext) 
     if not deleted:
         await callback.answer("❌ Kanal topilmadi.", show_alert=True)
         return
+    await bump_sub_version()
     await state.clear()
+    await callback.answer("O'chirildi!", show_alert=False)
     await _show_subscription_list(
         bot=callback.bot,
         chat_id=callback.from_user.id,
         callback=callback,
     )
-    await callback.answer("✅ O'chirildi")
 
 
 @router.callback_query(F.data == "adm:sign")
