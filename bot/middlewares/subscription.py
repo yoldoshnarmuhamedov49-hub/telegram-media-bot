@@ -86,7 +86,11 @@ class SubscriptionMiddleware(BaseMiddleware):
         markup = missing_subscription_keyboard(missing)
 
         if isinstance(event, CallbackQuery):
-            await event.answer("❌ Siz hali barcha guruh va kanallarga obuna bo'lmagansiz!", show_alert=True)
+            missing_titles = ", ".join(channel.title for channel in missing[:3])
+            alert_text = "❌ Siz hali barcha guruh va kanallarga obuna bo'lmagansiz!"
+            if missing_titles:
+                alert_text += f"\nQolgan: {missing_titles}"
+            await event.answer(alert_text, show_alert=True)
             if event.message is not None:
                 await safe_edit_text(event.message, text, reply_markup=markup)
             return None
@@ -99,7 +103,9 @@ class SubscriptionMiddleware(BaseMiddleware):
                     uid: ts for uid, ts in self._last_prompt.items() if ts >= cutoff
                 }
             last = self._last_prompt.get(user.id, 0.0)
-            if now - last >= 5:
+            msg_text = event.text or ""
+            force_prompt = msg_text.startswith("/start")
+            if force_prompt or now - last >= 5:
                 self._last_prompt[user.id] = now
                 try:
                     await bot.send_message(event.chat.id, text, reply_markup=markup)
