@@ -141,8 +141,9 @@ def _subscriptions_text(
             icon = "👥" if channel.chat_type in ("group", "supergroup") else "📢"
             if not channel.check_member:
                 icon = "🔗"
-            status = "✅ tekshiriladi" if channel.check_member else "tekshiruvsiz"
-            if channel.check_member and statuses.get(channel.id) is False:
+            is_checkable = channel.check_member or channel.chat_type in ("channel", "group", "supergroup")
+            status = "✅ tekshiriladi" if is_checkable else "tekshiruvsiz"
+            if statuses.get(channel.id) is False:
                 status += " ⚠️ bot admin emas"
             lines.append(f"{index}. {icon} <b>{esc(channel.title)}</b> — {status}")
         lines.append("")
@@ -166,7 +167,7 @@ async def _show_subscription_list(
     added_ids = {str(channel.chat_id) for channel in channels if channel.chat_id}
     admin_statuses: dict[int, bool | None] = {}
     for channel in channels:
-        if channel.check_member:
+        if channel.check_member or channel.chat_type in ("channel", "group", "supergroup"):
             admin_statuses[channel.id] = await bot_is_admin_for_channel(bot, channel)
     text = _subscriptions_text(channels, known_chats, admin_statuses)
     markup = subscription_manage_keyboard(channels, known_chats, added_ids)
@@ -691,6 +692,30 @@ async def _add_external_link(message: Message, state: FSMContext, title: str, ur
     )
 
 
+async def _add_checked_chat(message: Message, state: FSMContext, known, url: str) -> None:
+    channels = await get_channels()
+    if any(str(channel.chat_id) == str(known.chat_id) for channel in channels):
+        await message.answer("❌ Bu joy allaqachon qo'shilgan.")
+        return
+    title = known.title or str(known.chat_id)
+    await add_channel(
+        title=title[:255],
+        url=url,
+        chat_id=str(known.chat_id),
+        chat_type=known.chat_type or "channel",
+        check_member=True,
+    )
+    await state.clear()
+    channels = await get_channels()
+    known_chats = await get_known_chats()
+    added_ids = {str(channel.chat_id) for channel in channels if channel.chat_id}
+    await message.answer(
+        f"✅ <b>{esc(title)}</b> majburiy obunaga qo'shildi.\n\n"
+        f"{_subscriptions_text(channels, known_chats)}",
+        reply_markup=subscription_manage_keyboard(channels, known_chats, added_ids),
+    )
+
+
 @router.message(StateFilter(SubscriptionStates.waiting_chat))
 async def admin_subscription_chat(message: Message, state: FSMContext, bot: Bot) -> None:
     forwarded_chat = getattr(message, "forward_from_chat", None)
@@ -703,7 +728,7 @@ async def admin_subscription_chat(message: Message, state: FSMContext, bot: Bot)
             bot_is_admin = False
         if not bot_is_admin:
             url = known.invite_link or (f"https://t.me/{known.username}" if known.username else f"https://t.me/c/{str(known.chat_id).removeprefix('-100')}")
-            await _add_external_link(message, state, known.title or str(known.chat_id), url)
+            await _add_checked_chat(message, state, known, url)
             return
         await state.update_data(
             pending_chat_id=str(forwarded_chat.id),
@@ -753,8 +778,8 @@ async def admin_subscription_chat(message: Message, state: FSMContext, bot: Bot)
         logger.debug("Bot admin check failed for %s: %s", chat.id, exc)
         bot_is_admin = False
     if not bot_is_admin:
-        url = known.invite_link or (f"https://t.me/{known.username}" if known.username else raw_text if raw_text.startswith("http") else str(chat.id))
-        await _add_external_link(message, state, known.title or str(chat.id), url)
+        url = known.invite_link or (f"https://t.me/{known.username}" if known.username else raw_text if raw_text.startswith("http") else f"https://t.me/c/{str(chat.id).removeprefix('-100')}")
+        await _add_checked_chat(message, state, known, url)
         return
     await state.update_data(
         pending_chat_id=str(chat.id),

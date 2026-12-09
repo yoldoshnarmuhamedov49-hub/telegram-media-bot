@@ -66,6 +66,14 @@ def _reference_for_channel(channel: Channel) -> str | None:
     return channel_reference(channel)
 
 
+def _is_checkable_channel(channel: Channel) -> bool:
+    if channel.check_member:
+        return True
+    if channel.chat_type in ("channel", "group", "supergroup"):
+        return True
+    return bool(str(channel.chat_id or "").strip())
+
+
 def _chat_ref_value(reference: str) -> str | int:
     value = str(reference).strip()
     if value.lstrip("-").isdigit():
@@ -147,22 +155,26 @@ async def _missing_checked_channels(
 ) -> list[Channel]:
     missing: list[Channel] = []
     for channel in channels:
-        if not channel.check_member:
+        if not _is_checkable_channel(channel):
+            continue
+        if channel_reference(channel) is None:
+            logger.warning("Subscription channel %s has no resolvable chat reference", channel.id)
+            missing.append(channel)
             continue
         chat_ref = await _resolve_channel_chat_ref(bot, channel)
         if chat_ref is None:
+            missing.append(channel)
             continue
         try:
             member = await bot.get_chat_member(chat_ref, int(user_id))
         except TelegramAPIError as exc:
-            if _is_skip_error(exc):
-                if "user not found" not in str(exc).lower():
-                    await _notify_admin_channel_error(bot, channel, str(exc))
-                continue
             logger.warning("Subscription check API error for channel %s: %s", channel.id, exc)
+            await _notify_admin_channel_error(bot, channel, str(exc))
+            missing.append(channel)
             continue
         except Exception as exc:
             logger.warning("Subscription check failed for channel %s: %s", channel.id, exc)
+            missing.append(channel)
             continue
         if _is_member(member):
             continue
@@ -181,7 +193,7 @@ def _external_missing(
 ) -> list[Channel]:
     if verified_version >= sub_version:
         return []
-    return [channel for channel in channels if not channel.check_member]
+    return [channel for channel in channels if not _is_checkable_channel(channel)]
 
 
 def _ordered_missing(channels: list[Channel], missing_ids: set[int]) -> list[Channel]:
@@ -205,11 +217,11 @@ async def get_missing_channels(
 
 
 async def bot_is_admin_for_channel(bot: Bot, channel: Channel) -> bool | None:
-    if not channel.check_member:
+    if not _is_checkable_channel(channel):
         return None
     chat_ref = await _resolve_channel_chat_ref(bot, channel)
     if chat_ref is None:
-        return None
+        return False
     try:
         member = await bot.get_chat_member(chat_ref, bot.id)
     except Exception as exc:
