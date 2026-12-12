@@ -202,12 +202,12 @@ async def ai_menu_miniapp(message: Message) -> None:
     )
 
 
-@router.message(F.text == "🎵 MUSIC SEARCH")
+@router.message(F.text.in_({"🎵 MUSIC SEARCH", "🎵 Musiqa qidirish"}))
 async def ai_menu_search(message: Message) -> None:
     await message.answer("🎵 Qo'shiq nomi, ijrochi yoki kayfiyat yozing — men eng mos natijalarni topaman.")
 
 
-@router.message(F.text == "🤖 AI MUSIC ASSISTANT")
+@router.message(F.text.in_({"🤖 AI MUSIC ASSISTANT", "🤖 AI yordamchi"}))
 async def ai_menu_assistant(message: Message) -> None:
     if not await _require_ai_access_message(message):
         return
@@ -217,7 +217,7 @@ async def ai_menu_assistant(message: Message) -> None:
     )
 
 
-@router.message(F.text == "✨ AI RECOMMENDATIONS")
+@router.message(F.text.in_({"✨ AI RECOMMENDATIONS", "✨ AI tavsiyalar"}))
 async def ai_menu_recommendations(message: Message) -> None:
     if not await _require_ai_access_message(message):
         return
@@ -227,7 +227,7 @@ async def ai_menu_recommendations(message: Message) -> None:
     )
 
 
-@router.message(F.text == "🎧 AUDIO RECOGNITION")
+@router.message(F.text.in_({"🎧 AUDIO RECOGNITION", "🎧 Audio aniqlash"}))
 async def ai_menu_recognition(message: Message) -> None:
     enabled = str(await get_setting("recognition_enabled", "1") or "1") == "1"
     if not enabled and message.from_user and message.from_user.id != _config.admin_id:
@@ -241,7 +241,7 @@ async def ai_menu_recognition(message: Message) -> None:
     )
 
 
-@router.message(F.text == "📀 AI PLAYLIST CREATOR")
+@router.message(F.text.in_({"📀 AI PLAYLIST CREATOR", "📀 AI playlist"}))
 async def ai_menu_playlist(message: Message) -> None:
     if not await _require_ai_access_message(message):
         return
@@ -251,7 +251,7 @@ async def ai_menu_playlist(message: Message) -> None:
     )
 
 
-@router.message(F.text == "❤️ FAVORITES")
+@router.message(F.text.in_({"❤️ FAVORITES", "❤️ Sevimlilar"}))
 async def ai_menu_favorites(message: Message) -> None:
     favorites = await get_favorites(message.from_user.id, limit=10)
     if not favorites:
@@ -269,7 +269,7 @@ async def ai_menu_favorites(message: Message) -> None:
     )
 
 
-@router.message(F.text == "🕘 SEARCH HISTORY")
+@router.message(F.text.in_({"🕘 SEARCH HISTORY", "🕘 Tarix"}))
 async def ai_menu_history(message: Message) -> None:
     history = await get_search_history(message.from_user.id, limit=10)
     if not history:
@@ -281,7 +281,7 @@ async def ai_menu_history(message: Message) -> None:
     await message.answer("\n".join(lines))
 
 
-@router.message(F.text == "⚙️ SETTINGS")
+@router.message(F.text.in_({"⚙️ SETTINGS", "⚙️ Sozlamalar"}))
 async def ai_menu_settings(message: Message) -> None:
     preference = await get_user_preference(message.from_user.id)
     current = preference.get("language") or "avto"

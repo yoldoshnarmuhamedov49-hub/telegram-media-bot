@@ -66,8 +66,12 @@ class TestMiniAppRoutes(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(page.status, 200)
                 html = await page.text()
                 self.assertIn("Melody Music Station", html)
-                self.assertIn('id="snow"', html)
+                self.assertIn('id="queueList"', html)
+                self.assertIn("Oddiy chat", html)
+                self.assertIn("Musiqa chat", html)
+                self.assertIn("AI chat", html)
                 self.assertIn("Karta", html)
+                self.assertNotIn('id="snow"', html)
 
                 unauthorized = await client.get("/api/ai-status")
                 self.assertEqual(unauthorized.status, 401)
@@ -81,6 +85,20 @@ class TestMiniAppRoutes(unittest.IsolatedAsyncioTestCase):
                 payload = await status.json()
                 self.assertTrue(payload["ok"])
                 self.assertIn("price", payload)
+                self.assertIn("is_admin", payload)
+
+                chat_no_auth = await client.post("/api/chat", json={"mode": "simple", "text": "salom"})
+                self.assertEqual(chat_no_auth.status, 401)
+
+                chat = await client.post(
+                    "/api/chat",
+                    json={"mode": "simple", "text": "salom"},
+                    headers={"X-Init-Data": init_data},
+                )
+                self.assertEqual(chat.status, 200)
+                chat_payload = await chat.json()
+                self.assertTrue(chat_payload["ok"])
+                self.assertIn("Salom", chat_payload["reply"])
         finally:
             await bot.session.close()
 

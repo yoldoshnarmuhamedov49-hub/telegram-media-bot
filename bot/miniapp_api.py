@@ -30,10 +30,13 @@ from bot.database import (
     get_playlists,
     get_setting,
     is_ai_active,
+    record_ai_conversation,
 )
 from bot.services import downloader
-from bot.services.ai_engine import parse_intent_heuristic
+from bot.services.ai_engine import parse_intent_heuristic, understand_query
 from bot.services.music_search import search_music_intelligent
+from bot.services.playlist_engine import create_ai_playlist
+from bot.services.recommendation_engine import get_recommendations
 from bot.utils import detect_platform
 
 logger = logging.getLogger(__name__)
@@ -284,6 +287,7 @@ def register_miniapp_routes(app: web.Application, config: Config) -> None:
         return web.json_response(
             {
                 "ok": True,
+                "is_admin": bool(int(user_id) == config.admin_id),
                 "active": bool(active),
                 "until": until.isoformat() if until is not None else None,
                 "price": AI_PRICE_UZS,
@@ -292,6 +296,103 @@ def register_miniapp_routes(app: web.Application, config: Config) -> None:
                 "card_label": PAYMENT_CARD_LABEL,
             }
         )
+
+    async def api_chat(request: web.Request) -> web.JSONResponse:
+        user_id = _user_id_from_request(request, config)
+        if user_id is None:
+            return _error(401, "Telegram ichidan oching.", "unauthorized")
+        try:
+            body = await request.json()
+        except Exception:
+            return _error(400, "JSON kutilmoqda.", "bad_request")
+        mode = str(body.get("mode") or "simple").strip().lower()
+        if mode not in ("simple", "music", "ai"):
+            mode = "simple"
+        text = str(body.get("text") or "").strip()[:1000]
+        if not text:
+            return _error(400, "Xabar bo‘sh.", "empty_text")
+
+        reply = ""
+        results: list[dict[str, Any]] = []
+        intent_name = "search"
+        try:
+            if mode == "ai":
+                ai_global = str(await get_setting("ai_enabled", "1") or "1") == "1"
+                if not ai_global:
+                    return web.json_response(
+                        {"ok": False, "error": "ai_off", "message": "AI rejim vaqtincha o‘chirildi."},
+                        status=403,
+                    )
+                active = int(user_id) == config.admin_id or await is_ai_active(int(user_id))
+                if not active:
+                    return web.json_response(
+                        {
+                            "ok": False,
+                            "error": "paywall",
+                            "message": "AI rejim pulli.",
+                            "price": AI_PRICE_UZS,
+                            "days": AI_SUBSCRIPTION_DAYS,
+                            "card": PAYMENT_CARD_NUMBER,
+                            "card_label": PAYMENT_CARD_LABEL,
+                        },
+                        status=403,
+                    )
+                understood = await understand_query(text, user_id=int(user_id))
+                intent_name = understood.intent
+                if understood.intent == "playlist":
+                    playlist, tracks, _parsed = await create_ai_playlist(
+                        text,
+                        user_id=int(user_id),
+                        intent=understood,
+                    )
+                    results = [dict(track.result_json or {}) for track in tracks]
+                    reply = f"📀 {playlist.title} tayyor — {len(results)} ta trek."
+                elif understood.intent in ("recommend", "similar"):
+                    results, _parsed = await get_recommendations(
+                        text,
+                        user_id=int(user_id),
+                        intent=understood,
+                    )
+                    reply = "✨ Sizga mos tavsiyalar:"
+                else:
+                    results, _parsed = await search_music_intelligent(
+                        text,
+                        user_id=int(user_id),
+                        intent=understood,
+                    )
+                    reply = "🎵 Topilgan musiqalar:" if results else "❌ Hech narsa topilmadi."
+            elif mode == "music":
+                parsed = parse_intent_heuristic(text)
+                intent_name = parsed.intent
+                results = await downloader.search_music(text, limit=20)
+                reply = f"🎵 {len(results)} ta natija topildi." if results else "❌ Hech narsa topilmadi. Boshqacha nom yozing."
+            else:
+                lower = text.lower()
+                parsed = parse_intent_heuristic(text)
+                intent_name = parsed.intent
+                if any(word in lower for word in ("salom", "hello", "привет", "hi")) and len(text) < 40:
+                    reply = "👋 Salom! Musiqa topish uchun qo‘shiq nomini yozing, havola yuboring yoki fayl tashlang."
+                elif any(word in lower for word in ("yordam", "help", "qanday")):
+                    reply = (
+                        "Yordam: qo‘shiq nomi yozsangiz topaman. Havola yuborsangiz MP3 qilaman. "
+                        "Fayl tashlasangiz toza MP3 formatda qaytaraman. AI chat pulli rejimda kuchliroq qidiradi."
+                    )
+                elif any(word in lower for word in ("rahmat", "tashakkur", "спасибо")):
+                    reply = "Arzimaydi! Yana musiqa kerak bo‘lsa yozing 🎵"
+                else:
+                    results = await downloader.search_music(text, limit=20)
+                    reply = f"🎵 {len(results)} ta natija topildi." if results else "❌ Topilmadi. Qo‘shiq nomi yoki ijrochini aniqroq yozing."
+        except Exception as exc:
+            logger.exception("Mini App chat failed: %s", exc)
+            return _error(502, "Chatda xatolik yuz berdi.", "chat_failed")
+
+        try:
+            await record_ai_conversation(int(user_id), "user", text)
+            await record_ai_conversation(int(user_id), "assistant", reply[:500])
+        except Exception as exc:
+            logger.debug("Chat history record failed: %s", exc)
+        public = [_public_result(int(user_id), item, config.bot_token) for item in results[:20]]
+        return web.json_response({"ok": True, "reply": reply, "intent": intent_name, "mode": mode, "results": public})
 
     async def api_play(request: web.Request) -> web.StreamResponse:
         return await _serve_track(request, config, clean_mp3=False)
@@ -365,6 +466,7 @@ def register_miniapp_routes(app: web.Application, config: Config) -> None:
     app.router.add_get("/api/saved", api_saved)
     app.router.add_post("/api/favorite", api_favorite)
     app.router.add_get("/api/ai-status", api_ai_status)
+    app.router.add_post("/api/chat", api_chat)
     app.router.add_get("/api/play/{token}", api_play)
     app.router.add_get("/api/download/{token}", api_download)
     app.router.add_post("/api/mp3-link", api_mp3_link)

@@ -306,12 +306,12 @@ def promo_test_keyboard() -> InlineKeyboardMarkup:
 
 def user_main_reply_keyboard(include_admin: bool = False) -> ReplyKeyboardMarkup:
     rows = [
-        [KeyboardButton(text="🎵 MUSIC SEARCH")],
-        [KeyboardButton(text="🤖 AI MUSIC ASSISTANT"), KeyboardButton(text="✨ AI RECOMMENDATIONS")],
-        [KeyboardButton(text="🎧 AUDIO RECOGNITION"), KeyboardButton(text="📀 AI PLAYLIST CREATOR")],
-        [KeyboardButton(text="❤️ FAVORITES"), KeyboardButton(text="🕘 SEARCH HISTORY")],
+        [KeyboardButton(text="🎵 Musiqa qidirish")],
+        [KeyboardButton(text="🤖 AI yordamchi"), KeyboardButton(text="✨ AI tavsiyalar")],
+        [KeyboardButton(text="🎧 Audio aniqlash"), KeyboardButton(text="📀 AI playlist")],
+        [KeyboardButton(text="❤️ Sevimlilar"), KeyboardButton(text="🕘 Tarix")],
         [KeyboardButton(text="📱 MINI APP")],
-        [KeyboardButton(text="⚙️ SETTINGS")],
+        [KeyboardButton(text="⚙️ Sozlamalar")],
     ]
     if include_admin:
         rows.append([KeyboardButton(text="⚙️ Admin Panel"), KeyboardButton(text="📊 Statistika")])
