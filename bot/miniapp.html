@@ -88,6 +88,7 @@
     <button type="button" class="tabbtn" data-tab="chat">💬 Chatlar</button>
     <button type="button" class="tabbtn" data-tab="saved">❤️ Saqlangan</button>
     <button type="button" class="tabbtn" data-tab="mp3">🎛 Toza MP3</button>
+    <button type="button" class="tabbtn" data-tab="settings">⚙️ Sozlamalar</button>
   </nav>
 
   <section id="tab-home">
@@ -173,6 +174,25 @@
       <div id="mp3Status" class="status"></div>
     </div>
   </section>
+
+  <section id="tab-settings" class="hidden">
+    <div class="card">
+      <h2>⚙️ Sozlamalar</h2>
+      <label class="toggle">
+        <span>▶️ Ochilganda musiqani avtomatik qo‘yish</span>
+        <input id="setAutoplay" type="checkbox">
+      </label>
+      <label class="toggle">
+        <span>🔊 Ovoz balandligi (past boshlanadi)</span>
+        <span><input id="setVolume" type="range" min="0" max="100" step="5"> <b id="volLabel">30%</b></span>
+      </label>
+      <label class="toggle">
+        <span>❄️ Qor animatsiyasi</span>
+        <input id="setSnow" type="checkbox">
+      </label>
+      <div class="small" style="margin-top:10px">Bu sozlamalar shu qurilmada saqlanadi. Ovoz darajasi trek boshlanganda qo‘llanadi.</div>
+    </div>
+  </section>
 </div>
 
 <div class="playerbar">
@@ -213,11 +233,68 @@ const els = {
   chatMsgs: document.getElementById("chatMsgs"),
   chatInput: document.getElementById("chatInput"),
   chatStatus: document.getElementById("chatStatus"),
+  setAutoplay: document.getElementById("setAutoplay"),
+  setVolume: document.getElementById("setVolume"),
+  volLabel: document.getElementById("volLabel"),
+  setSnow: document.getElementById("setSnow"),
 };
 
 let queue = [];
 let currentIndex = -1;
 let chatMode = "simple";
+
+const SETTINGS_KEY = "melody_miniapp_settings_v1";
+function loadMiniSettings() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}");
+    const volPercent = Math.min(100, Math.max(0, parseInt(saved.volumePercent ?? 30, 10) || 0));
+    return { autoplay: saved.autoplay !== false, volume: volPercent / 100, snow: saved.snow !== false };
+  } catch (_) {
+    return { autoplay: true, volume: 0.3, snow: true };
+  }
+}
+const miniSettings = loadMiniSettings();
+function saveMiniSettings() {
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify({
+      autoplay: miniSettings.autoplay,
+      volumePercent: Math.round(miniSettings.volume * 100),
+      snow: miniSettings.snow
+    }));
+  } catch (_) {}
+}
+function applyVolume() {
+  try { els.player.volume = miniSettings.volume; } catch (_) {}
+}
+function syncSettingsUI() {
+  if (els.setAutoplay) els.setAutoplay.checked = miniSettings.autoplay;
+  if (els.setSnow) els.setSnow.checked = miniSettings.snow;
+  if (els.setVolume) els.setVolume.value = String(Math.round(miniSettings.volume * 100));
+  if (els.volLabel) els.volLabel.textContent = Math.round(miniSettings.volume * 100) + "%";
+}
+if (els.setAutoplay) {
+  els.setAutoplay.addEventListener("change", () => {
+    miniSettings.autoplay = !!els.setAutoplay.checked;
+    saveMiniSettings();
+  });
+}
+if (els.setVolume) {
+  els.setVolume.addEventListener("input", () => {
+    miniSettings.volume = Math.min(100, Math.max(0, parseInt(els.setVolume.value || "30", 10) || 0)) / 100;
+    if (els.volLabel) els.volLabel.textContent = Math.round(miniSettings.volume * 100) + "%";
+    saveMiniSettings();
+    applyVolume();
+  });
+}
+if (els.setSnow) {
+  els.setSnow.addEventListener("change", () => {
+    miniSettings.snow = !!els.setSnow.checked;
+    saveMiniSettings();
+    if (window.__setSnowEnabled) window.__setSnowEnabled(miniSettings.snow);
+  });
+}
+syncSettingsUI();
+applyVolume();
 
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -301,6 +378,7 @@ async function playQueueIndex(index) {
   renderQueue();
   els.player.src = playUrlFor(item);
   els.player.load();
+  applyVolume();
   try {
     await els.player.play();
     document.getElementById("playPauseBtn").textContent = "⏸";
@@ -447,7 +525,7 @@ document.querySelectorAll(".tabbtn").forEach(btn => {
     document.querySelectorAll(".tabbtn").forEach(b => b.classList.remove("active"));
     btn.classList.add("active");
     const tab = btn.getAttribute("data-tab");
-    ["home", "chat", "saved", "mp3"].forEach(name => {
+    ["home", "chat", "saved", "mp3", "settings"].forEach(name => {
       document.getElementById("tab-" + name).classList.toggle("hidden", name !== tab);
     });
   });
@@ -547,6 +625,7 @@ async function uploadFile(file) {
     renderQueue();
     els.player.src = playUrl;
     els.nowTitle.textContent = "🎵 " + file.name;
+    applyVolume();
     try { await els.player.play(); } catch (_) {}
     downloadBlob(blob, "melody-clean.mp3");
     status.textContent = "✅ Toza MP3 tayyor va yuklandi.";
@@ -582,14 +661,18 @@ async function autoLoad() {
     if (favorites.length) {
       items = favorites;
       setQueue(items, false);
-      els.queueStatus.textContent = "❤️ Sevimlilardan ijro boshlandi — ⏹ bilan to‘xtating.";
+      els.queueStatus.textContent = "❤️ Sevimlilar navbatga qo‘yildi.";
     } else {
       items = await search("funk", false, false);
       if (!items.length) {
         els.queueStatus.textContent = "Musiqa topilmadi, qidiruvga yozing.";
         return;
       }
-      els.queueStatus.textContent = "▶️ Avto ijro boshlandi — pastdagi ⏹ bilan to‘xtating.";
+      els.queueStatus.textContent = "🎵 Navbat tayyor.";
+    }
+    if (!miniSettings.autoplay) {
+      els.queueStatus.textContent = "🎵 Navbat tayyor — tinglash uchun ▶️ ni bosing.";
+      return;
     }
     const preferred = items.findIndex(it => it.source === "hitmotop" && it.token);
     await playQueueIndex(preferred >= 0 ? preferred : 0);
@@ -624,7 +707,14 @@ autoLoad();
   window.addEventListener("resize", resize);
   resize();
   const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  let snowEnabled = miniSettings.snow !== false;
+  let snowRunning = false;
   function tick(t) {
+    if (!snowEnabled) {
+      ctx.clearRect(0, 0, w, h);
+      snowRunning = false;
+      return;
+    }
     ctx.clearRect(0, 0, w, h);
     for (const f of flakes) {
       const x = f.x + Math.sin((t / 1500) + f.phase) * 14;
@@ -638,9 +728,20 @@ autoLoad();
       if (f.x > w + 5) f.x = -5;
       if (f.x < -5) f.x = w + 5;
     }
-    if (!reduced) requestAnimationFrame(tick);
+    if (!reduced && snowEnabled) requestAnimationFrame(tick);
+    else snowRunning = false;
   }
-  requestAnimationFrame(tick);
+  function startSnow() {
+    if (snowRunning || reduced) return;
+    snowRunning = true;
+    requestAnimationFrame(tick);
+  }
+  window.__setSnowEnabled = (enabled) => {
+    snowEnabled = !!enabled;
+    if (snowEnabled) startSnow();
+    else ctx.clearRect(0, 0, w, h);
+  };
+  if (snowEnabled) startSnow();
 })();
 </script>
 </body>

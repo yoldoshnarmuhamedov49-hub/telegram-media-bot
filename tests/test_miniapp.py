@@ -73,6 +73,10 @@ class TestMiniAppRoutes(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Karta", html)
                 self.assertIn('id="snow"', html)
                 self.assertIn("Yangi yil", html)
+                self.assertIn('id="setAutoplay"', html)
+                self.assertIn('id="setVolume"', html)
+                self.assertIn('id="setSnow"', html)
+                self.assertIn("Sozlamalar", html)
 
                 unauthorized = await client.get("/api/ai-status")
                 self.assertEqual(unauthorized.status, 401)
