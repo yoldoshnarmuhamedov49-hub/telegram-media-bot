@@ -485,6 +485,9 @@ async def _search_audius(query: str) -> list[dict[str, Any]]:
             if raw_id
             else None
         )
+        permalink = str(item.get("permalink") or "")
+        if permalink.startswith("/"):
+            permalink = "https://audius.co" + permalink
         results.append(
             {
                 "id": f"au:{track_id}",
@@ -492,8 +495,8 @@ async def _search_audius(query: str) -> list[dict[str, Any]]:
                 "performer": performer,
                 "artist": performer,
                 "duration": _duration_int(item.get("duration")),
-                "url": str(item.get("permalink") or ""),
-                "webpage_url": str(item.get("permalink") or ""),
+                "url": permalink,
+                "webpage_url": permalink,
                 "direct_url": stream_url,
                 "thumbnail": thumbnail,
                 "album": album_name,
@@ -971,6 +974,14 @@ def _ensure_full_length(path: Path, result: dict[str, Any]) -> None:
 async def _download_result_once(result: dict[str, Any], directory: str) -> tuple[Path, dict[str, Any]]:
     source = str(result.get("source") or "")
     url = str(result.get("url") or "")
+    if source == "audius" and url.startswith("/"):
+        url = "https://audius.co" + url
+    if source == "audius":
+        direct_url = str(result.get("direct_url") or "")
+        if direct_url and "/stream" in direct_url:
+            path = await _download_direct_mp3(direct_url, directory)
+            _ensure_full_length(path, result)
+            return path, _result_summary(result)
     if source == "hitmotop":
         direct_url = str(result.get("direct_url") or url or "")
         if direct_url:
