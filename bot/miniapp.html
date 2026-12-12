@@ -574,8 +574,14 @@ document.getElementById("adminOpenBtn").addEventListener("click", () => {
 async function autoLoad() {
   els.queueStatus.textContent = "🎵 Siz uchun musiqalar yuklanmoqda…";
   try {
-    const items = await search("popular music", false, true);
-    els.queueStatus.textContent = items.length ? "▶️ Avto ijro boshlandi — pastdagi ⏹ bilan to‘xtating." : "Musiqa topilmadi, qidiruvga yozing.";
+    const items = await search("popular music", false, false);
+    if (!items.length) {
+      els.queueStatus.textContent = "Musiqa topilmadi, qidiruvga yozing.";
+      return;
+    }
+    const preferred = items.findIndex(it => it.source === "hitmotop" && it.token);
+    await playQueueIndex(preferred >= 0 ? preferred : 0);
+    els.queueStatus.textContent = "▶️ Avto ijro boshlandi — pastdagi ⏹ bilan to‘xtating.";
   } catch (e) {
     els.queueStatus.textContent = "Avto yuklash bo‘lmadi — qidiruvga yozing.";
   }

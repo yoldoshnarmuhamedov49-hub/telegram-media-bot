@@ -144,7 +144,7 @@ async def _stream_direct_mp3(
     url: str,
     result: dict[str, Any],
     clean_mp3: bool,
-) -> web.StreamResponse:
+) -> web.StreamResponse | None:
     timeout = aiohttp.ClientTimeout(total=90)
     headers = {"User-Agent": downloader.USER_AGENT}
     session = aiohttp.ClientSession(timeout=timeout, headers=headers)
@@ -152,12 +152,13 @@ async def _stream_direct_mp3(
         upstream = await session.get(url, allow_redirects=True)
     except Exception as exc:
         await session.close()
-        logger.warning("Direct MP3 stream connect failed: %s", exc)
-        return _error(502, "Audio yuklab bo‘lmadi.", "download_failed")
+        logger.warning("Direct MP3 stream connect failed, falling back: %s", exc)
+        return None
     if upstream.status != 200:
         upstream.release()
         await session.close()
-        return _error(502, "Audio yuklab bo‘lmadi.", "download_failed")
+        logger.warning("Direct MP3 stream status=%s, falling back", upstream.status)
+        return None
     response_headers = {"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"}
     if clean_mp3:
         filename = _safe_filename(
@@ -190,7 +191,9 @@ async def _serve_track(request: web.Request, config: Config, clean_mp3: bool) ->
         return _error(403, "Bu trek boshqa foydalanuvchiga tegishli.", "forbidden")
     direct_url = str(result.get("direct_url") or "")
     if result.get("source") == "hitmotop" and direct_url:
-        return await _stream_direct_mp3(request, direct_url, result, clean_mp3)
+        streamed = await _stream_direct_mp3(request, direct_url, result, clean_mp3)
+        if streamed is not None:
+            return streamed
     workdir = Path(tempfile.mkdtemp(prefix="melody-miniapp-"))
     try:
         path, info = await downloader.download_track(result, str(workdir))
