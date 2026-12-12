@@ -153,7 +153,7 @@ class GeminiProvider:
 
     def __init__(self, api_key: str, model: str) -> None:
         self.api_key = api_key
-        self.model = model or "gemini-1.5-flash"
+        self.model = model or "gemini-3.5-flash-lite"
 
     async def understand(self, text: str) -> dict[str, Any] | None:
         url = (
@@ -169,6 +169,7 @@ class GeminiProvider:
             url,
             {"x-goog-api-key": self.api_key, "Content-Type": "application/json"},
             payload,
+            timeout=30,
         )
         if not data:
             return None
@@ -257,7 +258,7 @@ async def analyze_with_provider(text: str) -> tuple[dict[str, Any] | None, str, 
     if provider is None:
         return None, cfg.provider, cfg.model, False
     try:
-        data = await asyncio.wait_for(provider.understand(text), timeout=10)
+        data = await asyncio.wait_for(provider.understand(text), timeout=35)
     except Exception as exc:
         logger.debug("AI provider understand failed: %s", exc)
         return None, provider.name, getattr(provider, "model", cfg.model), True
