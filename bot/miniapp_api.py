@@ -222,7 +222,7 @@ def register_miniapp_routes(app: web.Application, config: Config) -> None:
             results, used_intent = await search_music_intelligent(query, user_id=int(user_id), intent=parsed)
             intent_name = used_intent.intent
         else:
-            results = await downloader.search_music(query, limit=20)
+            results, _background = await downloader.search_first_page(query, limit=20)
             intent_name = parsed.intent
         public = [_public_result(int(user_id), item, config.bot_token) for item in results[:20]]
         return web.json_response({"ok": True, "intent": intent_name, "results": public})
@@ -364,7 +364,7 @@ def register_miniapp_routes(app: web.Application, config: Config) -> None:
             elif mode == "music":
                 parsed = parse_intent_heuristic(text)
                 intent_name = parsed.intent
-                results = await downloader.search_music(text, limit=20)
+                results, _bg = await downloader.search_first_page(text, limit=20)
                 reply = f"🎵 {len(results)} ta natija topildi." if results else "❌ Hech narsa topilmadi. Boshqacha nom yozing."
             else:
                 lower = text.lower()
@@ -380,7 +380,7 @@ def register_miniapp_routes(app: web.Application, config: Config) -> None:
                 elif any(word in lower for word in ("rahmat", "tashakkur", "спасибо")):
                     reply = "Arzimaydi! Yana musiqa kerak bo‘lsa yozing 🎵"
                 else:
-                    results = await downloader.search_music(text, limit=20)
+                    results, _bg = await downloader.search_first_page(text, limit=20)
                     reply = f"🎵 {len(results)} ta natija topildi." if results else "❌ Topilmadi. Qo‘shiq nomi yoki ijrochini aniqroq yozing."
         except Exception as exc:
             logger.exception("Mini App chat failed: %s", exc)
