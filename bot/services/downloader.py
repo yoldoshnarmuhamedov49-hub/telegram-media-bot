@@ -123,8 +123,8 @@ def _result_key(result: dict[str, Any]) -> str:
     return f"{title}|{performer}"
 
 
-def _search_soundcloud_sync(query: str) -> list[dict[str, Any]]:
-    options = _base_opts(youtube=False, impersonate=False)
+def _search_soundcloud_sync_once(query: str, impersonate: bool = False) -> list[dict[str, Any]]:
+    options = _base_opts(youtube=False, impersonate=impersonate)
     options.update(
         {
             "extract_flat": "in_playlist",
@@ -170,6 +170,14 @@ def _search_soundcloud_sync(query: str) -> list[dict[str, Any]]:
             }
         )
     return results
+
+
+def _search_soundcloud_sync(query: str) -> list[dict[str, Any]]:
+    try:
+        return _search_soundcloud_sync_once(query, impersonate=False)
+    except Exception as exc:
+        logger.debug("SoundCloud plain search failed, retrying impersonated: %s", exc)
+        return _search_soundcloud_sync_once(query, impersonate=True)
 
 
 def _search_youtube_music_sync(query: str) -> list[dict[str, Any]]:
@@ -227,6 +235,50 @@ def _search_youtube_music_sync(query: str) -> list[dict[str, Any]]:
     return results
 
 
+def _search_youtube_web_sync(query: str) -> list[dict[str, Any]]:
+    options = _base_opts(youtube=True)
+    options.update(
+        {
+            "extract_flat": "in_playlist",
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "playlistend": 20,
+        }
+    )
+    with YoutubeDL(options) as ydl:
+        info = ydl.extract_info(f"ytsearch20:{query}", download=False)
+    if not info:
+        return []
+    results: list[dict[str, Any]] = []
+    for entry in info.get("entries") or []:
+        if not entry:
+            continue
+        title = str(entry.get("title") or "")
+        if not title:
+            continue
+        video_id = str(entry.get("id") or "")
+        webpage_url = entry.get("webpage_url") or entry.get("url") or ""
+        if not webpage_url and video_id:
+            webpage_url = f"https://www.youtube.com/watch?v={video_id}"
+        performer = _clean_uploader(entry.get("uploader") or entry.get("channel") or "")
+        results.append(
+            {
+                "id": f"yt:{video_id}" if video_id else f"yt:{hashlib.sha256(webpage_url.encode('utf-8')).hexdigest()[:16]}",
+                "title": title,
+                "performer": performer,
+                "artist": performer,
+                "duration": _duration_int(entry.get("duration")),
+                "url": webpage_url,
+                "webpage_url": webpage_url,
+                "direct_url": None,
+                "thumbnail": _best_thumbnail(entry),
+                "source": "youtube",
+            }
+        )
+    return results
+
+
 def _parse_hitmotop_duration(text: str | None) -> int:
     if not text:
         return 0
@@ -238,7 +290,7 @@ def _parse_hitmotop_duration(text: str | None) -> int:
     return int(match.group(1)) * 60 + int(match.group(2))
 
 
-def _parse_hitmotop_html(html_text: str) -> list[dict[str, Any]]:
+def _parse_hitmotop_html(html_text: str | bytes) -> list[dict[str, Any]]:
     from bs4 import BeautifulSoup
 
     soup = BeautifulSoup(html_text, "lxml")
@@ -311,34 +363,123 @@ def _parse_hitmotop_html(html_text: str) -> list[dict[str, Any]]:
     return results
 
 
-async def _fetch_hitmotop_html(query: str) -> str:
+async def _fetch_hitmotop_bytes(query: str) -> bytes:
     url = "https://rus.hitmotop.com/search?q=" + urllib.parse.quote(query)
     try:
         from curl_cffi.requests import AsyncSession
 
         async with AsyncSession(impersonate="chrome", timeout=8) as session:
             response = await session.get(url)
+            content = getattr(response, "content", b"")
+            if isinstance(content, bytes) and content:
+                return content
             text = getattr(response, "text", "")
             if isinstance(text, str) and text:
-                return text
-            content = getattr(response, "content", b"")
-            if isinstance(content, bytes):
-                return content.decode("utf-8", errors="ignore")
-            return str(content or "")
+                return text.encode("utf-8", errors="ignore")
     except Exception as exc:
         logger.debug("Hitmotop curl_cffi failed, falling back to aiohttp: %s", exc)
     headers = {"User-Agent": USER_AGENT, "Accept-Language": "ru-RU,ru;q=0.9"}
     timeout = aiohttp.ClientTimeout(total=12)
     async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
         async with session.get(url, allow_redirects=True) as response:
-            return await response.text(errors="ignore")
+            return await response.read()
+
+
+async def _fetch_hitmotop_html(query: str) -> str:
+    raw = await _fetch_hitmotop_bytes(query)
+    return raw.decode("utf-8", errors="ignore")
 
 
 async def _search_hitmotop(query: str) -> list[dict[str, Any]]:
-    html_text = await _fetch_hitmotop_html(query)
-    if not html_text:
+    html_bytes = await _fetch_hitmotop_bytes(query)
+    if not html_bytes:
         return []
-    return await asyncio.to_thread(_parse_hitmotop_html, html_text)
+    return await asyncio.to_thread(_parse_hitmotop_html, html_bytes)
+
+
+async def _search_deezer(query: str) -> list[dict[str, Any]]:
+    url = "https://api.deezer.com/search?q=" + urllib.parse.quote(query) + "&limit=20"
+    headers = {"User-Agent": USER_AGENT}
+    timeout = aiohttp.ClientTimeout(total=8)
+    async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
+        async with session.get(url, allow_redirects=True) as response:
+            if response.status != 200:
+                return []
+            payload = await response.json(content_type=None)
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list):
+        return []
+    results: list[dict[str, Any]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "")
+        if not title:
+            continue
+        artist_obj = item.get("artist") if isinstance(item.get("artist"), dict) else {}
+        performer = str(artist_obj.get("name") or item.get("artist") or "")
+        album = item.get("album") if isinstance(item.get("album"), dict) else {}
+        thumbnail = album.get("cover_medium") or album.get("cover") or item.get("preview")
+        track_id = str(item.get("id") or hashlib.sha256((title + performer).encode("utf-8")).hexdigest()[:16])
+        results.append(
+            {
+                "id": f"dz:{track_id}",
+                "title": title,
+                "performer": performer,
+                "artist": performer,
+                "duration": _duration_int(item.get("duration")),
+                "url": str(item.get("link") or ""),
+                "webpage_url": str(item.get("link") or ""),
+                "direct_url": None,
+                "thumbnail": thumbnail,
+                "source": "deezer",
+            }
+        )
+    return results
+
+
+async def _search_audius(query: str) -> list[dict[str, Any]]:
+    query_string = urllib.parse.urlencode(
+        {"query": query, "limit": 20, "app_name": "MelodyMusicBot"}
+    )
+    url = "https://discoveryprovider.audius.co/v1/tracks/search?" + query_string
+    headers = {"User-Agent": USER_AGENT}
+    timeout = aiohttp.ClientTimeout(total=8)
+    async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
+        async with session.get(url, allow_redirects=True) as response:
+            if response.status != 200:
+                return []
+            payload = await response.json(content_type=None)
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list):
+        return []
+    results: list[dict[str, Any]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "")
+        if not title:
+            continue
+        user_obj = item.get("user") if isinstance(item.get("user"), dict) else {}
+        performer = str(user_obj.get("name") or item.get("artist") or "")
+        artwork = item.get("artwork") if isinstance(item.get("artwork"), dict) else {}
+        thumbnail = artwork.get("150x150") or artwork.get("480x480") or item.get("artwork_url")
+        track_id = str(item.get("id") or hashlib.sha256((title + performer).encode("utf-8")).hexdigest()[:16])
+        results.append(
+            {
+                "id": f"au:{track_id}",
+                "title": title,
+                "performer": performer,
+                "artist": performer,
+                "duration": _duration_int(item.get("duration")),
+                "url": str(item.get("permalink") or ""),
+                "webpage_url": str(item.get("permalink") or ""),
+                "direct_url": None,
+                "thumbnail": thumbnail,
+                "source": "audius",
+            }
+        )
+    return results
 
 
 def _merge_results(source_lists: list[list[dict[str, Any]]], limit: int) -> list[dict[str, Any]]:
@@ -362,7 +503,7 @@ def _merge_results(source_lists: list[list[dict[str, Any]]], limit: int) -> list
 
 SEARCH_CACHE_TTL_SECONDS = 15 * 60
 _SEARCH_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
-_SOURCE_ORDER = ("soundcloud", "hitmotop", "youtube")
+_SOURCE_ORDER = ("hitmotop", "youtube", "soundcloud", "deezer", "audius", "youtube_web")
 
 
 def _normalize_query(query: str) -> str:
@@ -381,6 +522,8 @@ def _cache_get(query_key: str) -> list[dict[str, Any]] | None:
 
 
 def _cache_set(query: str, results: list[dict[str, Any]]) -> None:
+    if len(results) < 10:
+        return
     import time
 
     now = time.monotonic()
@@ -398,6 +541,9 @@ def _source_tasks(query: str) -> dict[str, asyncio.Task[list[dict[str, Any]]]]:
         "soundcloud": asyncio.create_task(asyncio.to_thread(_search_soundcloud_sync, query)),
         "hitmotop": asyncio.create_task(_search_hitmotop(query)),
         "youtube": asyncio.create_task(asyncio.to_thread(_search_youtube_music_sync, query)),
+        "deezer": asyncio.create_task(_search_deezer(query)),
+        "audius": asyncio.create_task(_search_audius(query)),
+        "youtube_web": asyncio.create_task(asyncio.to_thread(_search_youtube_web_sync, query)),
     }
 
 
@@ -475,6 +621,17 @@ async def search_first_page(
                 task.cancel()
                 by_name[name] = []
         merged = _merge_results(_ordered_lists(by_name), limit)
+    if len(merged) < 10:
+        second_tasks = _source_tasks(clean_query)
+        done3, _pending3 = await asyncio.wait(set(second_tasks.values()), timeout=5)
+        second_by_name: dict[str, list[dict[str, Any]]] = {}
+        for name, task in second_tasks.items():
+            if task in done3:
+                second_by_name[name] = _finished_result(task)
+            else:
+                task.cancel()
+        second_merged = _merge_results(_ordered_lists(second_by_name), limit)
+        merged = _merge_results([merged, second_merged], limit)
     _cache_set(query_key, merged)
     return merged, None
 
