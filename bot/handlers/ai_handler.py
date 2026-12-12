@@ -6,12 +6,24 @@ import logging
 import tempfile
 
 from aiogram import Bot, F, Router
-from aiogram.types import CallbackQuery, FSInputFile, Message
+from aiogram.filters import StateFilter
+from aiogram.fsm.context import FSMContext
+from aiogram.types import (
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from bot.config import load_config
+from bot.constants import AI_PRICE_UZS, AI_SUBSCRIPTION_DAYS
 from bot.database import (
     add_favorite,
     clear_search_history,
+    create_ai_payment,
+    decide_ai_payment,
+    get_ai_payment,
     get_audio_cache,
     get_favorite,
     get_favorites,
@@ -20,6 +32,7 @@ from bot.database import (
     get_search_history,
     get_setting,
     get_user_preference,
+    is_ai_active,
     record_download,
     remove_playlist_track,
     save_audio_cache,
@@ -28,6 +41,7 @@ from bot.database import (
 )
 from bot.keyboards import (
     ai_mood_keyboard,
+    ai_paywall_keyboard,
     favorites_keyboard,
     playlist_controls_keyboard,
     user_settings_keyboard,
@@ -39,6 +53,7 @@ from bot.services.music_ui import send_music_results
 from bot.services.playlist_engine import create_ai_playlist, format_playlist_text
 from bot.services.recommendation_engine import get_recommendations
 from bot.services.sessions import get_owned_session
+from bot.states import AIStates
 from bot.utils import esc, format_duration, make_caption, safe_delete, safe_edit_text
 
 logger = logging.getLogger(__name__)
@@ -53,6 +68,54 @@ MOOD_QUERIES = {
     "driving": "driving music",
     "random": "popular pop music",
 }
+
+
+def ai_paywall_text() -> str:
+    return (
+        "🤖 <b>AI rejim pulli</b>\n\n"
+        f"Narx: <b>{AI_PRICE_UZS} so‘m / 1 oy</b>\n\n"
+        "AI rejim kuchli web qidiruv, tavsiyalar va playlist yaratishni yoqadi. "
+        "To‘lov chekini rasm yoki fayl qilib shu botga yuboring — admin tasdiqlagach 1 oyga ochiladi."
+    )
+
+
+async def _ai_access_state(user_id: int) -> str:
+    if int(user_id) == _config.admin_id:
+        return "admin"
+    global_on = str(await get_setting("ai_enabled", "1") or "1") == "1"
+    if not global_on:
+        return "off"
+    if await is_ai_active(int(user_id)):
+        return "active"
+    return "paywall"
+
+
+async def _require_ai_access_message(message: Message) -> bool:
+    state = await _ai_access_state(message.from_user.id)
+    if state in ("admin", "active"):
+        return True
+    if state == "off":
+        await message.answer("🤖 AI rejim vaqtincha o'chirilgan.")
+    else:
+        await message.answer(ai_paywall_text(), reply_markup=ai_paywall_keyboard())
+    return False
+
+
+async def _require_ai_access_callback(callback: CallbackQuery) -> bool:
+    state = await _ai_access_state(callback.from_user.id)
+    if state in ("admin", "active"):
+        return True
+    if state == "off":
+        await callback.answer("🤖 AI vaqtincha o'chirilgan.", show_alert=True)
+    else:
+        await callback.answer("🤖 AI rejim pulli: chek yuboring.", show_alert=True)
+        if callback.message is not None:
+            await callback.bot.send_message(
+                callback.message.chat.id,
+                ai_paywall_text(),
+                reply_markup=ai_paywall_keyboard(),
+            )
+    return False
 
 
 async def _upload_action_loop(bot: Bot, chat_id: int) -> None:
@@ -122,6 +185,8 @@ async def ai_menu_search(message: Message) -> None:
 
 @router.message(F.text == "🤖 AI MUSIC ASSISTANT")
 async def ai_menu_assistant(message: Message) -> None:
+    if not await _require_ai_access_message(message):
+        return
     await message.answer(
         "🤖 <b>AI Music Assistant</b>\n\nBugun qanday musiqa eshitsam bo'ladi? Kayfiyatni tanlang yoki shunchaki yozing: “mashinada eshitishga zo'r musiqa”, “romantik playlist”, “Sevara Nazar qo'shiqlari”.",
         reply_markup=ai_mood_keyboard("recommend"),
@@ -130,6 +195,8 @@ async def ai_menu_assistant(message: Message) -> None:
 
 @router.message(F.text == "✨ AI RECOMMENDATIONS")
 async def ai_menu_recommendations(message: Message) -> None:
+    if not await _require_ai_access_message(message):
+        return
     await message.answer(
         "✨ <b>AI Recommendations</b>\n\nKayfiyat yoki janrni tanlang — haqiqiy katalogdan mos qo'shiqlarni tavsiya qilaman.",
         reply_markup=ai_mood_keyboard("recommend"),
@@ -152,6 +219,8 @@ async def ai_menu_recognition(message: Message) -> None:
 
 @router.message(F.text == "📀 AI PLAYLIST CREATOR")
 async def ai_menu_playlist(message: Message) -> None:
+    if not await _require_ai_access_message(message):
+        return
     await message.answer(
         "📀 <b>AI Playlist Creator</b>\n\nKayfiyatni tanlang yoki yozing: “10 ta driving qo‘shiq”, “20 relaxing songs”, “o‘zbek hits playlist”.",
         reply_markup=ai_mood_keyboard("playlist"),
@@ -217,6 +286,8 @@ async def _mood_results(mode: str, mood: str, user_id: int) -> tuple[list[dict],
 @router.callback_query(F.data.startswith("ai:mood:"))
 async def ai_mood_callback(callback: CallbackQuery, bot: Bot) -> None:
     mood = (callback.data or "").rsplit(":", 1)[-1]
+    if not await _require_ai_access_callback(callback):
+        return
     await callback.answer()
     if callback.message is None:
         return
@@ -244,6 +315,8 @@ async def ai_mood_callback(callback: CallbackQuery, bot: Bot) -> None:
 @router.callback_query(F.data.startswith("pl:mood:"))
 async def ai_playlist_mood_callback(callback: CallbackQuery, bot: Bot) -> None:
     mood = (callback.data or "").rsplit(":", 1)[-1]
+    if not await _require_ai_access_callback(callback):
+        return
     await callback.answer()
     if callback.message is None:
         return
@@ -471,3 +544,105 @@ async def settings_language(callback: CallbackQuery) -> None:
 async def settings_clear_history(callback: CallbackQuery) -> None:
     deleted = await clear_search_history(callback.from_user.id)
     await callback.answer(f"🧹 {deleted} ta yozuv tozalandi", show_alert=True)
+
+
+@router.callback_query(F.data == "ai:pay:send")
+async def ai_payment_send_instruction(callback: CallbackQuery, state: FSMContext) -> None:
+    await callback.answer()
+    await state.set_state(AIStates.waiting_ai_receipt)
+    if callback.message is not None:
+        await callback.bot.send_message(
+            callback.message.chat.id,
+            f"🧾 <b>AI rejim: {AI_PRICE_UZS} so‘m / 1 oy</b>\n\n"
+            "To‘lov chekini rasm yoki fayl qilib shu yerga yuboring. "
+            "Admin tasdiqlagach AI rejim 1 oyga ochiladi.",
+        )
+
+
+@router.message(StateFilter(AIStates.waiting_ai_receipt), F.photo | F.document)
+async def ai_receipt_received(message: Message, bot: Bot, state: FSMContext) -> None:
+    file_id = ""
+    if message.photo:
+        file_id = message.photo[-1].file_id
+    elif message.document is not None:
+        file_id = message.document.file_id
+    if not file_id:
+        await message.answer("❌ Chek fayli topilmadi. Rasm yoki fayl yuboring.")
+        return
+    payment = await create_ai_payment(
+        user_id=message.from_user.id,
+        amount=AI_PRICE_UZS,
+        receipt_file_id=file_id,
+        receipt_message_id=message.message_id,
+    )
+    await state.clear()
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="✅ Tasdiqlash", callback_data=f"ai:pay:approve:{payment.id}"),
+                InlineKeyboardButton(text="❌ Rad etish", callback_data=f"ai:pay:reject:{payment.id}"),
+            ]
+        ]
+    )
+    caption = (
+        "🧾 <b>AI to‘lov cheki</b>\n\n"
+        f"ID: <code>{payment.id}</code>\n"
+        f"Foydalanuvchi: <code>{message.from_user.id}</code>\n"
+        f"@{esc(message.from_user.username or '')}\n"
+        f"Summa: <b>{AI_PRICE_UZS} so‘m</b>"
+    )
+    try:
+        await bot.copy_message(
+            chat_id=_config.admin_id,
+            from_chat_id=message.chat.id,
+            message_id=message.message_id,
+            caption=caption,
+            reply_markup=markup,
+        )
+    except Exception as exc:
+        logger.debug("Receipt copy to admin failed, sending text notice: %s", exc)
+        await bot.send_message(_config.admin_id, caption, reply_markup=markup)
+    await message.answer("✅ Chek qabul qilindi. Admin tasdiqlagach AI rejim 1 oyga ochiladi.")
+
+
+@router.callback_query(F.data.startswith("ai:pay:approve:") | F.data.startswith("ai:pay:reject:"))
+async def ai_payment_decide(callback: CallbackQuery, bot: Bot) -> None:
+    if callback.from_user.id != _config.admin_id:
+        await callback.answer("⛔️ Ruxsat yo‘q.", show_alert=True)
+        return
+    parts = (callback.data or "").split(":")
+    if len(parts) < 4:
+        await callback.answer("❌ Noto‘g‘ri so‘rov.", show_alert=True)
+        return
+    action = parts[2]
+    try:
+        payment_id = int(parts[3])
+    except ValueError:
+        await callback.answer("❌ Noto‘g‘ri so‘rov.", show_alert=True)
+        return
+    approved = action == "approve"
+    payment = await decide_ai_payment(
+        payment_id,
+        approved=approved,
+        decided_by=callback.from_user.id,
+        days=AI_SUBSCRIPTION_DAYS,
+    )
+    if payment is None:
+        await callback.answer("❌ To‘lov topilmadi.", show_alert=True)
+        return
+    await callback.answer("✅ Tasdiqlandi" if approved else "❌ Rad etildi", show_alert=True)
+    if approved:
+        await bot.send_message(
+            payment.user_id,
+            f"✅ <b>AI rejim yoqildi!</b>\n\nAI obuna {AI_SUBSCRIPTION_DAYS} kunga faollashtirildi. Endi AI Assistant, Recommendations va Playlist ishlatishingiz mumkin.",
+        )
+        status_text = "✅ Tasdiqlandi — foydalanuvchiga AI 1 oyga yoqildi."
+    else:
+        await bot.send_message(
+            payment.user_id,
+            "❌ <b>AI to‘lov cheki rad etildi.</b>\n\nIltimos, to‘lovni tekshirib qayta yuboring.",
+        )
+        status_text = "❌ Rad etildi — foydalanuvchiga xabar yuborildi."
+    if callback.message is not None:
+        await safe_edit_text(callback.message, status_text)
+    _ = await get_ai_payment(payment_id)

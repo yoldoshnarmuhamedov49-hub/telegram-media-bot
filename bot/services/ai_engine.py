@@ -12,6 +12,11 @@ try:
 except Exception:  # pragma: no cover - RapidFuzz is in requirements
     _rf_fuzz = None  # type: ignore[assignment]
 
+try:
+    from unidecode import unidecode as _unidecode
+except Exception:  # pragma: no cover - Unidecode is in requirements
+    _unidecode = None  # type: ignore[assignment]
+
 _ALLOWED_INTENTS = {"search", "similar", "playlist", "recommend", "chat"}
 
 _CYRILLIC_MAP = {
@@ -104,7 +109,10 @@ def transliterate_cyrillic(text: str) -> str:
             out.append(replacement.upper() if char.isupper() and replacement else replacement)
         else:
             out.append(char)
-    return "".join(out)
+    result = "".join(out)
+    if _unidecode is not None:
+        result = _unidecode(result)
+    return result
 
 
 def normalize_query_text(text: str) -> str:
@@ -299,6 +307,16 @@ def expand_queries(intent: AIIntent) -> list[str]:
     add(primary)
     latin_primary = transliterate_cyrillic(primary)
     add(latin_primary)
+    words = latin_primary.split()
+    if len(words) >= 2:
+        add(" ".join(words[1:] + words[:1]))
+    if len(words) >= 3:
+        add(" ".join(words[2:] + words[:2]))
+        add(" ".join(words[:2] + words[2:]))
+    if intent.title and not intent.artist:
+        add(intent.title)
+    if intent.artist and not intent.title:
+        add(f"{intent.artist} song")
     if intent.artist and intent.title:
         add(f"{intent.artist} {intent.title}")
     elif intent.artist:
@@ -379,6 +397,12 @@ async def understand_query(text: str, user_id: int | None = None) -> AIIntent:
         db_enabled_raw = await get_setting("ai_enabled", "1")
         if str(db_enabled_raw or "1") != "1":
             return heuristic
+        if user_id is not None:
+            from bot.config import load_config
+            from bot.database import is_ai_active
+
+            if int(user_id) != load_config().admin_id and not await is_ai_active(int(user_id)):
+                return heuristic
         data, provider_name, model_name, attempted = await analyze_with_provider(text)
         if attempted:
             await record_ai_usage(provider_name, model_name, success=data is not None)

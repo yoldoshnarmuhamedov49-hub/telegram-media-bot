@@ -9,7 +9,12 @@ from aiogram.types import (
     ReplyKeyboardMarkup,
 )
 
-from bot.constants import ADMIN_TEXT_AUTO_OFF, ADMIN_TEXT_AUTO_ON, SEARCH_PAGE_SIZE
+from bot.constants import (
+    ADMIN_TEXT_AUTO_OFF,
+    ADMIN_TEXT_AUTO_ON,
+    AI_PRICE_UZS,
+    SEARCH_PAGE_SIZE,
+)
 from bot.models import Channel, KnownChat
 
 
@@ -137,6 +142,7 @@ def admin_panel_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="📈 AI usage", callback_data="adm:ai_stats"),
                 InlineKeyboardButton(text="🧹 Cache tozalash", callback_data="adm:clear_cache"),
             ],
+            [InlineKeyboardButton(text="💳 AI to'lovlar", callback_data="adm:ai_payments")],
             [InlineKeyboardButton(text="📌 Reklama imzosi (Caption)", callback_data="adm:sign")],
             [InlineKeyboardButton(text="🍪 Cookies.txt yangilash", callback_data="adm:cookies")],
             [InlineKeyboardButton(text="💾 Baza zahirasi (Backup)", callback_data="adm:backup")],
@@ -361,6 +367,19 @@ def favorites_keyboard(favorite_ids: list[int]) -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text=f"▶️ {index}", callback_data=f"fav:play:{favorite_id}")]
         )
     return InlineKeyboardMarkup(inline_keyboard=rows) if rows else InlineKeyboardMarkup(inline_keyboard=[])
+
+
+def ai_paywall_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=f"🧾 Chek yuborish ({AI_PRICE_UZS} so'm)",
+                    callback_data="ai:pay:send",
+                )
+            ]
+        ]
+    )
 
 
 def user_settings_keyboard(language: str = "") -> InlineKeyboardMarkup:

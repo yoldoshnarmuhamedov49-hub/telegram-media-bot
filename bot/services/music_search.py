@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import logging
-import urllib.parse
+import os
+import time
 from typing import Any
 
 import aiohttp
@@ -21,19 +23,194 @@ _USER_AGENT = (
 )
 
 
-async def _search_musicbrainz(query: str) -> list[dict[str, Any]]:
-    params = urllib.parse.urlencode({"query": query, "type": "recording", "fmt": "json", "limit": 20})
-    url = "https://musicbrainz.org/search?" + params
-    headers = {
-        "User-Agent": "MelodyMusicStationBot/1.0 (Telegram music bot)",
-        "Accept": "application/json",
-    }
+async def _get_json_retry(
+    url: str,
+    *,
+    headers: dict[str, str],
+    params: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     timeout = aiohttp.ClientTimeout(total=8)
-    async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-        async with session.get(url, allow_redirects=True) as response:
-            if response.status != 200:
-                return []
-            payload = await response.json(content_type=None)
+    for attempt in range(2):
+        try:
+            async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
+                async with session.get(url, params=params, allow_redirects=True) as response:
+                    if response.status == 429 or response.status >= 500:
+                        if attempt == 0:
+                            await asyncio.sleep(0.5)
+                            continue
+                        logger.debug("Metadata GET temporary failure status=%s", response.status)
+                        return None
+                    if response.status != 200:
+                        return None
+                    parsed = await response.json(content_type=None)
+                    return parsed if isinstance(parsed, dict) else None
+        except Exception as exc:
+            logger.debug("Metadata GET failed: %s", exc)
+            if attempt == 0:
+                await asyncio.sleep(0.5)
+                continue
+            return None
+    return None
+
+
+_SPOTIFY_TOKEN_CACHE: dict[str, Any] = {"access_token": "", "expires_at": 0.0}
+
+
+async def _spotify_access_token(client_id: str, client_secret: str) -> str | None:
+    now = time.time()
+    cached = str(_SPOTIFY_TOKEN_CACHE.get("access_token") or "")
+    expires_at = float(_SPOTIFY_TOKEN_CACHE.get("expires_at") or 0)
+    if cached and expires_at > now + 30:
+        return cached
+    credentials = base64.b64encode(f"{client_id}:{client_secret}".encode("utf-8")).decode("ascii")
+    headers = {
+        "Authorization": f"Basic {credentials}",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": _USER_AGENT,
+    }
+    timeout = aiohttp.ClientTimeout(total=10)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            async with session.post(
+                "https://accounts.spotify.com/api/token",
+                data={"grant_type": "client_credentials"},
+            ) as response:
+                if response.status != 200:
+                    return None
+                payload = await response.json(content_type=None)
+    except Exception as exc:
+        logger.debug("Spotify token request failed: %s", exc)
+        return None
+    token = str(payload.get("access_token") or "") if isinstance(payload, dict) else ""
+    if not token:
+        return None
+    try:
+        expires_in = int(payload.get("expires_in") or 3600)
+    except (TypeError, ValueError):
+        expires_in = 3600
+    _SPOTIFY_TOKEN_CACHE["access_token"] = token
+    _SPOTIFY_TOKEN_CACHE["expires_at"] = now + expires_in
+    return token
+
+
+async def _search_spotify(query: str) -> list[dict[str, Any]]:
+    client_id = (os.getenv("SPOTIFY_CLIENT_ID") or "").strip()
+    client_secret = (os.getenv("SPOTIFY_CLIENT_SECRET") or "").strip()
+    if not client_id or not client_secret:
+        return []
+    token = await _spotify_access_token(client_id, client_secret)
+    if not token:
+        return []
+    payload = await _get_json_retry(
+        "https://api.spotify.com/v1/search",
+        headers={"Authorization": f"Bearer {token}", "User-Agent": _USER_AGENT},
+        params={"q": query, "type": "track", "limit": 20},
+    )
+    tracks_obj = payload.get("tracks") if isinstance(payload, dict) else None
+    items = tracks_obj.get("items") if isinstance(tracks_obj, dict) else None
+    if not isinstance(items, list):
+        return []
+    results: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("name") or "")
+        if not title:
+            continue
+        artists = item.get("artists") if isinstance(item.get("artists"), list) else []
+        performer = ", ".join(
+            str(artist.get("name") or "") for artist in artists if isinstance(artist, dict)
+        )
+        album = item.get("album") if isinstance(item.get("album"), dict) else {}
+        images = album.get("images") if isinstance(album.get("images"), list) else []
+        thumbnail = None
+        if images and isinstance(images[0], dict):
+            thumbnail = images[0].get("url")
+        external = item.get("external_urls") if isinstance(item.get("external_urls"), dict) else {}
+        try:
+            duration = int(float(item.get("duration_ms") or 0)) // 1000
+        except (TypeError, ValueError):
+            duration = 0
+        track_id = str(item.get("id") or hashlib.sha256((title + performer).encode("utf-8")).hexdigest()[:16])
+        results.append(
+            {
+                "id": f"sp:{track_id}",
+                "title": title,
+                "performer": performer,
+                "artist": performer,
+                "duration": duration,
+                "url": str(external.get("spotify") or item.get("uri") or ""),
+                "webpage_url": str(external.get("spotify") or ""),
+                "direct_url": None,
+                "thumbnail": thumbnail,
+                "album": str(album.get("name") or ""),
+                "source": "spotify",
+            }
+        )
+    return results
+
+
+async def _search_youtube_data(query: str) -> list[dict[str, Any]]:
+    api_key = (os.getenv("YOUTUBE_API_KEY") or "").strip()
+    if not api_key:
+        return []
+    payload = await _get_json_retry(
+        "https://www.googleapis.com/youtube/v3/search",
+        headers={"User-Agent": _USER_AGENT},
+        params={
+            "part": "snippet",
+            "q": query,
+            "type": "video",
+            "maxResults": 20,
+            "key": api_key,
+        },
+    )
+    items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return []
+    results: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        video_obj = item.get("id") if isinstance(item.get("id"), dict) else {}
+        video_id = str(video_obj.get("videoId") or "")
+        snippet = item.get("snippet") if isinstance(item.get("snippet"), dict) else {}
+        title = str(snippet.get("title") or "")
+        if not title or not video_id:
+            continue
+        thumbs = snippet.get("thumbnails") if isinstance(snippet.get("thumbnails"), dict) else {}
+        thumb_obj = thumbs.get("high") or thumbs.get("medium") or thumbs.get("default") or {}
+        thumbnail = thumb_obj.get("url") if isinstance(thumb_obj, dict) else None
+        url = f"https://www.youtube.com/watch?v={video_id}"
+        results.append(
+            {
+                "id": f"yt:{video_id}",
+                "title": title,
+                "performer": str(snippet.get("channelTitle") or ""),
+                "artist": str(snippet.get("channelTitle") or ""),
+                "duration": 0,
+                "url": url,
+                "webpage_url": url,
+                "direct_url": None,
+                "thumbnail": thumbnail,
+                "album": "",
+                "source": "youtube",
+            }
+        )
+    return results
+
+
+async def _search_musicbrainz(query: str) -> list[dict[str, Any]]:
+    payload = await _get_json_retry(
+        "https://musicbrainz.org/search",
+        headers={
+            "User-Agent": "MelodyMusicStationBot/1.0 (Telegram music bot)",
+            "Accept": "application/json",
+        },
+        params={"query": query, "type": "recording", "fmt": "json", "limit": 20},
+    )
+    if payload is None:
+        return []
     recordings = payload.get("recordings") if isinstance(payload, dict) else None
     if not isinstance(recordings, list):
         return []
@@ -59,6 +236,10 @@ async def _search_musicbrainz(query: str) -> list[dict[str, Any]]:
         except (TypeError, ValueError):
             duration = 0
         rec_id = str(item.get("id") or hashlib.sha256((title + performer).encode("utf-8")).hexdigest()[:16])
+        album_name = ""
+        releases = item.get("releases")
+        if isinstance(releases, list) and releases and isinstance(releases[0], dict):
+            album_name = str(releases[0].get("title") or "")
         results.append(
             {
                 "id": f"mb:{rec_id}",
@@ -70,6 +251,7 @@ async def _search_musicbrainz(query: str) -> list[dict[str, Any]]:
                 "webpage_url": f"https://musicbrainz.org/recording/{rec_id}",
                 "direct_url": None,
                 "thumbnail": None,
+                "album": album_name,
                 "source": "musicbrainz",
             }
         )
@@ -77,17 +259,13 @@ async def _search_musicbrainz(query: str) -> list[dict[str, Any]]:
 
 
 async def _search_itunes(query: str) -> list[dict[str, Any]]:
-    params = urllib.parse.urlencode(
-        {"term": query, "media": "music", "entity": "song", "limit": 20, "country": "US", "lang": "en_us"}
+    payload = await _get_json_retry(
+        "https://itunes.apple.com/search",
+        headers={"User-Agent": _USER_AGENT},
+        params={"term": query, "media": "music", "entity": "song", "limit": 20, "country": "US", "lang": "en_us"},
     )
-    url = "https://itunes.apple.com/search?" + params
-    headers = {"User-Agent": _USER_AGENT}
-    timeout = aiohttp.ClientTimeout(total=8)
-    async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
-        async with session.get(url, allow_redirects=True) as response:
-            if response.status != 200:
-                return []
-            payload = await response.json(content_type=None)
+    if payload is None:
+        return []
     items = payload.get("results") if isinstance(payload, dict) else None
     if not isinstance(items, list):
         return []
@@ -118,6 +296,7 @@ async def _search_itunes(query: str) -> list[dict[str, Any]]:
                 "webpage_url": str(item.get("trackViewUrl") or ""),
                 "direct_url": None,
                 "thumbnail": artwork or None,
+                "album": str(item.get("collectionName") or ""),
                 "source": "itunes",
             }
         )
@@ -128,6 +307,8 @@ async def _metadata_results(query: str) -> list[dict[str, Any]]:
     gathered = await asyncio.gather(
         asyncio.wait_for(_search_musicbrainz(query), timeout=3.5),
         asyncio.wait_for(_search_itunes(query), timeout=3.5),
+        asyncio.wait_for(_search_spotify(query), timeout=3.5),
+        asyncio.wait_for(_search_youtube_data(query), timeout=3.5),
         return_exceptions=True,
     )
     merged: list[dict[str, Any]] = []

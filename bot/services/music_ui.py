@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 from typing import Any
 
 from aiogram import Bot
@@ -35,6 +36,25 @@ def render_music_page(
         lines.append("")
     lines.append(f"🔍 {esc(query)}")
     lines.append("")
+    if page == 0 and not recognized and results:
+        top = results[0]
+        top_title = esc(top.get("title") or "Noma'lum")
+        top_url = str(top.get("url") or top.get("webpage_url") or "")
+        if top_url.startswith(("http://", "https://")):
+            top_title = f'<a href="{html.escape(top_url, quote=True)}">{top_title}</a>'
+        lines.append("🎵 <b>MUSIQA TOPILDI</b>")
+        lines.append(f"🎧 Nomi: {top_title}")
+        top_performer = str(top.get("performer") or top.get("artist") or "")
+        if top_performer:
+            lines.append(f"👤 Artist: {esc(top_performer)}")
+        lines.append(f"⏱ Davomiyligi: {format_duration(top.get('duration'))}")
+        top_album = str(top.get("album") or "")
+        if top_album:
+            lines.append(f"💿 Albom: {esc(top_album)}")
+        top_source = str(top.get("source") or "")
+        if top_source:
+            lines.append(f"🌐 Manba: {esc(top_source)}")
+        lines.append("")
     start = page * SEARCH_PAGE_SIZE
     page_results = results[start : start + SEARCH_PAGE_SIZE]
     for offset, result in enumerate(page_results, start=1):

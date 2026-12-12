@@ -51,7 +51,9 @@ def _similarity(query: str, candidate: str) -> float:
     if not query or not candidate:
         return 0.0
     if _rf_fuzz is not None:
-        return float(_rf_fuzz.ratio(query, candidate))
+        return float(_rf_fuzz.ratio(query, candidate)) * 0.55 + float(
+            _rf_fuzz.token_set_ratio(query, candidate)
+        ) * 0.45
     query_tokens = set(query.split())
     candidate_tokens = set(candidate.split())
     if not query_tokens:
@@ -79,6 +81,14 @@ def score_result(query: str, intent: AIIntent | None, result: dict[str, Any]) ->
             score += 8.0
         if intent.mood and intent.mood.lower() in haystack:
             score += 6.0
+        if not intent.artist:
+            query_tokens = query_norm.split()
+            for split_at in range(1, min(3, len(query_tokens))):
+                artist_part = " ".join(query_tokens[:split_at])
+                title_part = " ".join(query_tokens[split_at:])
+                if title_part and artist_part in haystack and title_part in title_norm:
+                    score += 35.0
+                    break
     try:
         duration = int(result.get("duration") or 0)
     except (TypeError, ValueError):

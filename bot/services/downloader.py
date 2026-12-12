@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import aiohttp
+from cachetools import TTLCache
 from yt_dlp import YoutubeDL
 
 from bot.config import load_config
@@ -22,6 +23,7 @@ from bot.constants import (
     SEARCH_LIMIT,
     VIDEO_EXTENSIONS,
 )
+from bot.services.search_ranker import rank_results
 
 logger = logging.getLogger(__name__)
 
@@ -166,6 +168,7 @@ def _search_soundcloud_sync_once(query: str, impersonate: bool = False) -> list[
                 "webpage_url": webpage_url,
                 "direct_url": None,
                 "thumbnail": _best_thumbnail(entry),
+                "album": str(entry.get("album") or ""),
                 "source": "soundcloud",
             }
         )
@@ -212,6 +215,8 @@ def _search_youtube_music_sync(query: str) -> list[dict[str, Any]]:
         performer = ", ".join(artist_names)
         duration = _duration_int(item.get("duration_seconds") or item.get("duration") or 0)
         url = f"https://www.youtube.com/watch?v={video_id}" if video_id else ""
+        album_obj = item.get("album")
+        album_name = str(album_obj.get("name") or "") if isinstance(album_obj, dict) else str(album_obj or "")
         thumbnails = item.get("thumbnails") or []
         thumbnail = None
         if isinstance(thumbnails, list) and thumbnails:
@@ -229,6 +234,7 @@ def _search_youtube_music_sync(query: str) -> list[dict[str, Any]]:
                 "webpage_url": url,
                 "direct_url": None,
                 "thumbnail": thumbnail,
+                "album": album_name,
                 "source": "youtube",
             }
         )
@@ -273,6 +279,7 @@ def _search_youtube_web_sync(query: str) -> list[dict[str, Any]]:
                 "webpage_url": webpage_url,
                 "direct_url": None,
                 "thumbnail": _best_thumbnail(entry),
+                "album": str(entry.get("album") or ""),
                 "source": "youtube",
             }
         )
@@ -315,6 +322,7 @@ def _parse_hitmotop_html(html_text: str | bytes) -> list[dict[str, Any]]:
             except Exception:
                 meta = {}
         artist = str(meta.get("artist") or meta.get("performer") or meta.get("author") or "")
+        album_name = str(meta.get("album") or "")
         title = str(meta.get("title") or meta.get("name") or "")
         direct_url = ""
         for key in ("url", "mp3", "link", "file", "audio"):
@@ -357,6 +365,7 @@ def _parse_hitmotop_html(html_text: str | bytes) -> list[dict[str, Any]]:
                 "webpage_url": direct_url,
                 "direct_url": direct_url or None,
                 "thumbnail": None,
+                "album": album_name,
                 "source": "hitmotop",
             }
         )
@@ -432,6 +441,7 @@ async def _search_deezer(query: str) -> list[dict[str, Any]]:
                 "webpage_url": str(item.get("link") or ""),
                 "direct_url": None,
                 "thumbnail": thumbnail,
+                "album": str(album.get("title") or ""),
                 "source": "deezer",
             }
         )
@@ -463,6 +473,8 @@ async def _search_audius(query: str) -> list[dict[str, Any]]:
         user_obj = item.get("user") if isinstance(item.get("user"), dict) else {}
         performer = str(user_obj.get("name") or item.get("artist") or "")
         artwork = item.get("artwork") if isinstance(item.get("artwork"), dict) else {}
+        album_obj = item.get("album")
+        album_name = str(album_obj.get("name") or album_obj.get("title") or "") if isinstance(album_obj, dict) else str(album_obj or "")
         thumbnail = artwork.get("150x150") or artwork.get("480x480") or item.get("artwork_url")
         track_id = str(item.get("id") or hashlib.sha256((title + performer).encode("utf-8")).hexdigest()[:16])
         results.append(
@@ -476,6 +488,7 @@ async def _search_audius(query: str) -> list[dict[str, Any]]:
                 "webpage_url": str(item.get("permalink") or ""),
                 "direct_url": None,
                 "thumbnail": thumbnail,
+                "album": album_name,
                 "source": "audius",
             }
         )
@@ -502,7 +515,10 @@ def _merge_results(source_lists: list[list[dict[str, Any]]], limit: int) -> list
 
 
 SEARCH_CACHE_TTL_SECONDS = 15 * 60
-_SEARCH_CACHE: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+_SEARCH_CACHE: TTLCache[str, list[dict[str, Any]]] = TTLCache(
+    maxsize=200,
+    ttl=SEARCH_CACHE_TTL_SECONDS,
+)
 _SOURCE_ORDER = ("hitmotop", "youtube", "soundcloud", "deezer", "audius", "youtube_web")
 
 
@@ -511,12 +527,12 @@ def _normalize_query(query: str) -> str:
 
 
 def _cache_get(query_key: str) -> list[dict[str, Any]] | None:
-    entry = _SEARCH_CACHE.get(query_key)
-    if entry is None:
+    try:
+        results = _SEARCH_CACHE.get(query_key)
+    except Exception as exc:
+        logger.debug("Search cache get failed: %s", exc)
         return None
-    expires_at, results = entry
-    if expires_at < asyncio.get_running_loop().time():
-        _SEARCH_CACHE.pop(query_key, None)
+    if results is None:
         return None
     return [dict(item) for item in results]
 
@@ -524,16 +540,7 @@ def _cache_get(query_key: str) -> list[dict[str, Any]] | None:
 def _cache_set(query: str, results: list[dict[str, Any]]) -> None:
     if len(results) < 10:
         return
-    import time
-
-    now = time.monotonic()
-    expired = [key for key, value in _SEARCH_CACHE.items() if value[0] < now]
-    for key in expired:
-        _SEARCH_CACHE.pop(key, None)
-    _SEARCH_CACHE[query] = (now + SEARCH_CACHE_TTL_SECONDS, [dict(item) for item in results])
-    while len(_SEARCH_CACHE) > 200:
-        oldest = next(iter(_SEARCH_CACHE))
-        _SEARCH_CACHE.pop(oldest, None)
+    _SEARCH_CACHE[query] = [dict(item) for item in results]
 
 
 def clear_search_cache() -> None:
@@ -549,6 +556,20 @@ def _source_tasks(query: str) -> dict[str, asyncio.Task[list[dict[str, Any]]]]:
         "audius": asyncio.create_task(_search_audius(query)),
         "youtube_web": asyncio.create_task(asyncio.to_thread(_search_youtube_web_sync, query)),
     }
+
+
+def _cancel_and_consume(task: asyncio.Task) -> None:
+    if task.done():
+        if not task.cancelled():
+            task.exception()
+        return
+    task.cancel()
+
+    def _consume(done_task: asyncio.Task) -> None:
+        if not done_task.cancelled():
+            done_task.exception()
+
+    task.add_done_callback(_consume)
 
 
 def _finished_result(task: asyncio.Task[list[dict[str, Any]]]) -> list[dict[str, Any]]:
@@ -582,10 +603,10 @@ async def _complete_search(
             if task in done_names:
                 by_name[name] = _finished_result(task)
             else:
-                task.cancel()
+                _cancel_and_consume(task)
                 by_name[name] = []
         _ = pending_names
-    merged = _merge_results(_ordered_lists(by_name), limit)
+    merged = rank_results(query_key, None, _merge_results(_ordered_lists(by_name), limit), limit=limit)
     _cache_set(query_key, merged)
     return merged
 
@@ -610,7 +631,7 @@ async def search_first_page(
             by_name[name] = _finished_result(task)
         else:
             pending_by_name[name] = task
-    merged = _merge_results(_ordered_lists(by_name), limit)
+    merged = rank_results(clean_query, None, _merge_results(_ordered_lists(by_name), limit), limit=limit)
     if pending_by_name and len(merged) >= 10:
         background = asyncio.create_task(
             _complete_search(query_key, by_name, pending_by_name, limit)
@@ -622,9 +643,9 @@ async def search_first_page(
             if task in done2:
                 by_name[name] = _finished_result(task)
             else:
-                task.cancel()
+                _cancel_and_consume(task)
                 by_name[name] = []
-        merged = _merge_results(_ordered_lists(by_name), limit)
+        merged = rank_results(clean_query, None, _merge_results(_ordered_lists(by_name), limit), limit=limit)
     if len(merged) < 10:
         second_tasks = _source_tasks(clean_query)
         done3, _pending3 = await asyncio.wait(set(second_tasks.values()), timeout=5)
@@ -633,9 +654,9 @@ async def search_first_page(
             if task in done3:
                 second_by_name[name] = _finished_result(task)
             else:
-                task.cancel()
+                _cancel_and_consume(task)
         second_merged = _merge_results(_ordered_lists(second_by_name), limit)
-        merged = _merge_results([merged, second_merged], limit)
+        merged = rank_results(clean_query, None, _merge_results([merged, second_merged], limit), limit=limit)
     _cache_set(query_key, merged)
     return merged, None
 
@@ -1003,7 +1024,7 @@ async def download_track(result: dict[str, Any], directory: str) -> tuple[Path, 
     for task in tasks:
         if task in done and not task.cancelled() and task.exception() is None:
             for other in pending:
-                other.cancel()
+                _cancel_and_consume(other)
             return task.result()
     if pending:
         done2, _pending2 = await asyncio.wait(pending)

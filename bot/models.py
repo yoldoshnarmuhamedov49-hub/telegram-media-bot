@@ -31,6 +31,7 @@ class User(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     verified_sub_version: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_promo_msg_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    ai_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
 
     __table_args__ = (
@@ -203,6 +204,20 @@ class AIUsage(Base):
     model: Mapped[str] = mapped_column(String(128), nullable=False, default="")
     success: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+
+
+class AIPayment(Base):
+    __tablename__ = "ai_payments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    amount: Mapped[int] = mapped_column(Integer, nullable=False, default=10000)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
+    receipt_file_id: Mapped[str] = mapped_column(String(512), nullable=False, default="")
+    receipt_message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, nullable=False)
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    decided_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
 
 # Backward-compatible aliases for older imports during migration.

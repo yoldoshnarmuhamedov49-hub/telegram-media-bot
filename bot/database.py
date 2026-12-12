@@ -18,6 +18,7 @@ from bot.config import load_config
 from bot.constants import SESSION_TTL_HOURS
 from bot.models import (
     AIConversation,
+    AIPayment,
     AIUsage,
     AudioCache,
     Base,
@@ -59,6 +60,7 @@ EXPECTED_COLUMNS: dict[str, dict[str, str]] = {
         "is_active": "BOOLEAN DEFAULT 1 NOT NULL",
         "verified_sub_version": "INTEGER DEFAULT 0 NOT NULL",
         "last_promo_msg_id": "BIGINT",
+        "ai_until": "DATETIME",
         "created_at": "DATETIME",
     },
     "audio_cache": {
@@ -962,6 +964,16 @@ async def get_ai_stats() -> dict[str, Any]:
             )
         ).scalar_one()
         total_searches = (await session.execute(select(func.count()).select_from(SearchHistory))).scalar_one()
+        active_ai_users = (
+            await session.execute(
+                select(func.count()).select_from(User).where(User.ai_until > now)
+            )
+        ).scalar_one()
+        pending_ai_payments = (
+            await session.execute(
+                select(func.count()).select_from(AIPayment).where(AIPayment.status == "pending")
+            )
+        ).scalar_one()
         popular_rows = await session.execute(
             select(FavoriteTrack.title, FavoriteTrack.performer, func.count())
             .group_by(FavoriteTrack.title, FavoriteTrack.performer)
@@ -978,6 +990,8 @@ async def get_ai_stats() -> dict[str, Any]:
             "ai_provider_errors": int(failed_usage),
             "searches_total": int(total_searches),
             "failed_searches": int(failed_searches),
+            "active_ai_users": int(active_ai_users),
+            "pending_ai_payments": int(pending_ai_payments),
             "popular_tracks": popular,
         }
 
@@ -992,6 +1006,79 @@ async def cleanup_caches() -> dict[str, int]:
         counts["media_cache"] = int(media_result.rowcount or 0)
     await cleanup_sessions()
     return counts
+
+
+async def get_ai_until(user_id: int):
+    async with session_scope() as session:
+        user = await session.get(User, int(user_id))
+        if user is None:
+            return None
+        return user.ai_until
+
+
+async def is_ai_active(user_id: int) -> bool:
+    until = await get_ai_until(user_id)
+    return bool(until is not None and until > utcnow())
+
+
+async def set_ai_until(user_id: int, until) -> None:
+    async with session_scope() as session:
+        user = await session.get(User, int(user_id))
+        if user is not None:
+            user.ai_until = until
+
+
+async def create_ai_payment(
+    *,
+    user_id: int,
+    amount: int,
+    receipt_file_id: str,
+    receipt_message_id: int | None,
+) -> AIPayment:
+    async with session_scope() as session:
+        payment = AIPayment(
+            user_id=int(user_id),
+            amount=int(amount),
+            status="pending",
+            receipt_file_id=str(receipt_file_id or ""),
+            receipt_message_id=int(receipt_message_id) if receipt_message_id else None,
+        )
+        session.add(payment)
+        await session.flush()
+        return payment
+
+
+async def get_ai_payment(payment_id: int) -> AIPayment | None:
+    async with session_scope() as session:
+        return await session.get(AIPayment, int(payment_id))
+
+
+async def get_pending_ai_payments(limit: int = 10) -> list[AIPayment]:
+    async with session_scope() as session:
+        result = await session.execute(
+            select(AIPayment)
+            .where(AIPayment.status == "pending")
+            .order_by(AIPayment.created_at.desc(), AIPayment.id.desc())
+            .limit(max(1, int(limit)))
+        )
+        return list(result.scalars().all())
+
+
+async def decide_ai_payment(payment_id: int, approved: bool, decided_by: int, days: int = 30) -> AIPayment | None:
+    async with session_scope() as session:
+        payment = await session.get(AIPayment, int(payment_id))
+        if payment is None:
+            return None
+        payment.status = "approved" if approved else "rejected"
+        payment.decided_at = utcnow()
+        payment.decided_by = int(decided_by)
+        if approved:
+            user = await session.get(User, int(payment.user_id))
+            if user is not None:
+                base = user.ai_until if user.ai_until is not None and user.ai_until > utcnow() else utcnow()
+                user.ai_until = base + timedelta(days=int(days))
+        await session.flush()
+        return payment
 
 
 async def dump_all_tables() -> dict[str, list[dict[str, Any]]]:

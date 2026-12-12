@@ -14,6 +14,10 @@ class SubscriptionStates(StatesGroup):
     waiting_external = State()
 
 
+class AIStates(StatesGroup):
+    waiting_ai_receipt = State()
+
+
 class SettingsStates(StatesGroup):
     waiting_signature = State()
     waiting_cookies = State()

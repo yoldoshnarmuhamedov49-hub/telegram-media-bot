@@ -50,6 +50,18 @@ class TestAIIntent(unittest.IsolatedAsyncioTestCase):
         config = AIConfig(provider="openai", api_key="x", model="m", enabled=False)
         self.assertIsNone(get_provider(config))
 
+    def test_sevara_split_ranking(self) -> None:
+        results = [
+            {"id": "x", "title": "Seni", "performer": "Other Singer", "duration": 200, "source": "youtube"},
+            {"id": "y", "title": "Seni", "performer": "Sevara Nazar", "duration": 210, "source": "hitmotop"},
+        ]
+        intent = parse_intent_heuristic("Sevara Nazar seni")
+        ranked = rank_results("Sevara Nazar seni", intent, results, limit=10)
+        self.assertEqual(ranked[0]["performer"], "Sevara Nazar")
+
+    def test_unidecode_normalization(self) -> None:
+        self.assertEqual(transliterate_cyrillic("Beyoncé"), "Beyonce")
+
     def test_ranker_dedupe_and_exact_match(self) -> None:
         results = [
             {"id": "a", "title": "Other Song", "performer": "Singer", "duration": 200, "source": "youtube"},

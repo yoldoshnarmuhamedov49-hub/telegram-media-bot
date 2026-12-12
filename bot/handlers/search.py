@@ -18,6 +18,7 @@ from aiogram.types import (
 
 from bot.config import load_config
 from bot.constants import (
+    AI_PRICE_UZS,
     SEARCH_PAGE_SIZE,
     SETTING_CAPTION_AD,
     SETTING_MUSIC_SEARCH_ENABLED,
@@ -26,11 +27,16 @@ from bot.database import (
     delete_audio_cache,
     get_audio_cache,
     get_setting,
+    is_ai_active,
     record_download,
     save_audio_cache,
     update_session_data,
 )
-from bot.keyboards import music_page_keyboard, playlist_controls_keyboard
+from bot.keyboards import (
+    ai_paywall_keyboard,
+    music_page_keyboard,
+    playlist_controls_keyboard,
+)
 from bot.services import downloader
 from bot.services.ai_engine import parse_intent_heuristic
 from bot.services.music_ui import render_music_page, send_music_results
@@ -58,6 +64,15 @@ async def search_message(message: Message, bot: Bot) -> None:
             await message.answer("🔎 Musiqa qidiruvi vaqtincha o'chirilgan.")
             return
     parsed = parse_intent_heuristic(query)
+    if parsed.intent in ("playlist", "recommend", "similar") and message.from_user:
+        if int(message.from_user.id) != _config.admin_id and not await is_ai_active(int(message.from_user.id)):
+            await message.answer(
+                f"🤖 <b>AI rejim pulli:</b> {AI_PRICE_UZS} so‘m / 1 oy.\n\n"
+                "Chekni yuborish uchun tugmani bosing — admin tasdiqlagach ochiladi. "
+                "Oddiy musiqa qidiruvi bepul ishlaydi.",
+                reply_markup=ai_paywall_keyboard(),
+            )
+            return
     wait_message = await message.reply("⏳")
     try:
         if parsed.intent == "playlist":

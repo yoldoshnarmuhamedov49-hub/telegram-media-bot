@@ -34,6 +34,8 @@ SETTING_LAST_HOURLY_PROMO_TS = "last_hourly_promo_ts"
 SETTING_AI_ENABLED = "ai_enabled"
 SETTING_MUSIC_SEARCH_ENABLED = "music_search_enabled"
 SETTING_RECOGNITION_ENABLED = "recognition_enabled"
+AI_PRICE_UZS = 10000
+AI_SUBSCRIPTION_DAYS = 30
 
 ADMIN_TEXT_BROADCAST_MENU = "📢 Hammaga xabar"
 ADMIN_TEXT_AUTO_OFF = "🟢 Avto-Rassilka: OFF"

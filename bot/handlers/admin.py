@@ -49,6 +49,7 @@ from bot.database import (
     get_channels,
     get_known_chat,
     get_known_chats,
+    get_pending_ai_payments,
     get_setting,
     get_stats,
     get_user_ids,
@@ -1245,6 +1246,37 @@ async def admin_clear_cache(callback: CallbackQuery, state: FSMContext) -> None:
         "Qidiruv xotira keshi ham tozalandi."
     )
     await _edit(callback, text, back_to_admin_keyboard())
+
+
+@router.callback_query(F.data == "adm:ai_payments")
+async def admin_ai_payments(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    payments = await get_pending_ai_payments(limit=10)
+    if not payments:
+        await _edit(callback, "💳 <b>AI to‘lovlar</b>\n\nKutilayotgan cheklar yo‘q.", back_to_admin_keyboard())
+        await callback.answer()
+        return
+    lines = ["💳 <b>Kutilayotgan AI to‘lov cheklari</b>", ""]
+    rows = []
+    for payment in payments:
+        lines.append(
+            f"• ID <code>{payment.id}</code> — user <code>{payment.user_id}</code> — {int(payment.amount)} so‘m"
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"✅ Tasdiqlash #{payment.id}",
+                    callback_data=f"ai:pay:approve:{payment.id}",
+                ),
+                InlineKeyboardButton(
+                    text=f"❌ Rad #{payment.id}",
+                    callback_data=f"ai:pay:reject:{payment.id}",
+                ),
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="⬅️ Admin panel", callback_data="adm:home")])
+    await _edit(callback, "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows))
+    await callback.answer()
 
 
 @router.callback_query(F.data.startswith("adm:"))
