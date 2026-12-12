@@ -395,8 +395,10 @@ async function loadSaved() {
       els.playlists.innerHTML = "";
     }
     els.savedStatus.textContent = "";
+    return data;
   } catch (e) {
     els.savedStatus.textContent = e.message || "Saqlanganlar yuklanmadi.";
+    return null;
   }
 }
 async function search(query, aiOn, autoplay) {
@@ -574,14 +576,23 @@ document.getElementById("adminOpenBtn").addEventListener("click", () => {
 async function autoLoad() {
   els.queueStatus.textContent = "🎵 Siz uchun musiqalar yuklanmoqda…";
   try {
-    const items = await search("popular music", false, false);
-    if (!items.length) {
-      els.queueStatus.textContent = "Musiqa topilmadi, qidiruvga yozing.";
-      return;
+    const saved = await loadSaved().catch(() => null);
+    const favorites = (saved && saved.favorites) || [];
+    let items = [];
+    if (favorites.length) {
+      items = favorites;
+      setQueue(items, false);
+      els.queueStatus.textContent = "❤️ Sevimlilardan ijro boshlandi — ⏹ bilan to‘xtating.";
+    } else {
+      items = await search("funk", false, false);
+      if (!items.length) {
+        els.queueStatus.textContent = "Musiqa topilmadi, qidiruvga yozing.";
+        return;
+      }
+      els.queueStatus.textContent = "▶️ Avto ijro boshlandi — pastdagi ⏹ bilan to‘xtating.";
     }
     const preferred = items.findIndex(it => it.source === "hitmotop" && it.token);
     await playQueueIndex(preferred >= 0 ? preferred : 0);
-    els.queueStatus.textContent = "▶️ Avto ijro boshlandi — pastdagi ⏹ bilan to‘xtating.";
   } catch (e) {
     els.queueStatus.textContent = "Avto yuklash bo‘lmadi — qidiruvga yozing.";
   }

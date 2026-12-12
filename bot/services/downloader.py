@@ -984,11 +984,19 @@ async def _download_fallback_once(result: dict[str, Any], directory: str) -> tup
     query = f"{performer} {title}".strip() or title
     if not query:
         raise MediaDownloadError("Fallback uchun so'rov topilmadi.")
-    candidates = await search_music(query, limit=20)
-    ordered = [item for item in candidates if str(item.get("id")) != str(result.get("id"))]
-    ordered.extend(candidates)
+    candidates = await search_music(query, limit=30)
+    priority = {"hitmotop": 0, "soundcloud": 1, "youtube": 2, "audius": 3}
+    indexed = list(enumerate(candidates))
+    indexed.sort(
+        key=lambda pair: (
+            0 if str(pair[1].get("id")) != str(result.get("id")) else 1,
+            priority.get(str(pair[1].get("source") or ""), 4),
+            pair[0],
+        )
+    )
+    ordered = [item for _index, item in indexed]
     last_exc: Exception | None = None
-    for candidate in ordered[:8]:
+    for candidate in ordered[:12]:
         try:
             path, info = await _download_result_once(candidate, directory)
             merged = dict(info)
