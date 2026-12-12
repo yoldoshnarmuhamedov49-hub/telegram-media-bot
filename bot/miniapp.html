@@ -13,8 +13,11 @@
   }
   * { box-sizing:border-box; }
   html, body { margin:0; min-height:100%; color:var(--text); font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif; }
-  body { background:radial-gradient(ellipse at top, #1e3a5f 0%, var(--bg2) 38%, var(--bg1) 100%); overflow-x:hidden; }
+  body { background:radial-gradient(ellipse at 20% 0%, #7f1d2d 0%, transparent 45%), radial-gradient(ellipse at 85% 0%, #14532d 0%, transparent 42%), radial-gradient(ellipse at top, #1e3a5f 0%, var(--bg2) 38%, var(--bg1) 100%); overflow-x:hidden; }
+  #snow { position:fixed; inset:0; width:100%; height:100%; pointer-events:none; z-index:0; }
   .wrap { position:relative; z-index:1; max-width:860px; margin:0 auto; padding:16px 14px 150px; }
+  .newyear { margin-top:8px; font-weight:900; letter-spacing:.2px; color:#ffe9a8; text-shadow:0 2px 18px rgba(250,204,21,.35); }
+  .garland { margin-top:8px; font-size:15px; letter-spacing:3px; opacity:.95; }
   .hero { text-align:center; padding:10px 6px 4px; }
   .logo { font-size:40px; filter:drop-shadow(0 8px 24px rgba(56,189,248,.45)); }
   h1 { margin:6px 0 4px; font-size:25px; line-height:1.15; }
@@ -67,10 +70,13 @@
 </style>
 </head>
 <body>
+<canvas id="snow"></canvas>
 <div class="wrap">
   <div class="hero">
-    <div class="logo">🎵</div>
+    <div class="logo">🎄🎵</div>
     <h1>Melody Music Station</h1>
+    <div class="newyear">✨ Yangi yil muborak! ❄️</div>
+    <div class="garland">🔴🟡🟢🔵🟣🟠🔴🟡🟢🔵</div>
     <div class="sub">Musiqa qidirish, saqlangan treklar va toza MP3 — hammasi bir joyda</div>
     <div class="badge"><span id="aiDot" class="dot"></span><span id="aiBadge">AI tekshirilmoqda…</span></div>
   </div>
@@ -578,6 +584,48 @@ async function autoLoad() {
 loadAiStatus();
 loadSaved();
 autoLoad();
+
+// Yangi yil qori — doimiy yog‘ib turadi
+(function newYearSnow() {
+  const canvas = document.getElementById("snow");
+  if (!canvas) return;
+  const ctx = canvas.getContext("2d");
+  let w = 0, h = 0, flakes = [];
+  function resize() {
+    w = canvas.width = window.innerWidth;
+    h = canvas.height = window.innerHeight;
+    const count = Math.min(220, Math.max(70, Math.floor(w / 6)));
+    flakes = Array.from({length: count}, () => ({
+      x: Math.random() * w,
+      y: Math.random() * h,
+      r: Math.random() * 2.6 + 0.7,
+      s: Math.random() * 1.1 + 0.4,
+      drift: Math.random() * 0.7 - 0.35,
+      phase: Math.random() * Math.PI * 2,
+      alpha: Math.random() * 0.55 + 0.35
+    }));
+  }
+  window.addEventListener("resize", resize);
+  resize();
+  const reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  function tick(t) {
+    ctx.clearRect(0, 0, w, h);
+    for (const f of flakes) {
+      const x = f.x + Math.sin((t / 1500) + f.phase) * 14;
+      ctx.globalAlpha = f.alpha;
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath(); ctx.arc(x, f.y, f.r, 0, Math.PI * 2); ctx.fill();
+      ctx.globalAlpha = 1;
+      f.y += f.s;
+      f.x += f.drift;
+      if (f.y > h + 5) { f.y = -5; f.x = Math.random() * w; }
+      if (f.x > w + 5) f.x = -5;
+      if (f.x < -5) f.x = w + 5;
+    }
+    if (!reduced) requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+})();
 </script>
 </body>
 </html>
