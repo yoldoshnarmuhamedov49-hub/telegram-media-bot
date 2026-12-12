@@ -674,7 +674,16 @@ async function autoLoad() {
       els.queueStatus.textContent = "🎵 Navbat tayyor — tinglash uchun ▶️ ni bosing.";
       return;
     }
-    const preferred = items.findIndex(it => (it.source === "hitmotop" || it.source === "audius") && it.token);
+    let preferred = items.findIndex(it => (it.source === "hitmotop" || it.source === "audius") && it.token);
+    if (preferred < 0 && !favorites.length) {
+      els.queueStatus.textContent = "🎵 Direct treklar yuklanmoqda…";
+      await new Promise(resolve => setTimeout(resolve, 5000));
+      const retryItems = await search("funk", false, false);
+      if (retryItems.length) {
+        items = retryItems;
+        preferred = items.findIndex(it => (it.source === "hitmotop" || it.source === "audius") && it.token);
+      }
+    }
     await playQueueIndex(preferred >= 0 ? preferred : 0);
   } catch (e) {
     els.queueStatus.textContent = "Avto yuklash bo‘lmadi — qidiruvga yozing.";

@@ -282,7 +282,7 @@ def register_miniapp_routes(app: web.Application, config: Config) -> None:
             )
             if background is not None and not has_direct:
                 try:
-                    full_results = await asyncio.wait_for(background, timeout=6)
+                    full_results = await asyncio.wait_for(background, timeout=10)
                     if full_results:
                         results = full_results
                 except Exception as exc:

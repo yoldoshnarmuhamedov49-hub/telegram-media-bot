@@ -1024,6 +1024,8 @@ async def _download_fallback_once(result: dict[str, Any], directory: str) -> tup
         last_exc: Exception | None = None
         attempted = 0
         for candidate in _ordered(items):
+            if str(candidate.get("source") or "") == "deezer":
+                continue
             candidate_id = str(candidate.get("id") or "")
             if candidate_id in tried:
                 continue
