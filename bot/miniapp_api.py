@@ -13,6 +13,7 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
+import aiohttp
 from aiohttp import web
 from cachetools import TTLCache
 
@@ -138,17 +139,58 @@ async def _ensure_mp3(path: Path, workdir: Path) -> Path:
     return output
 
 
+async def _stream_direct_mp3(
+    request: web.Request,
+    url: str,
+    result: dict[str, Any],
+    clean_mp3: bool,
+) -> web.StreamResponse:
+    timeout = aiohttp.ClientTimeout(total=90)
+    headers = {"User-Agent": downloader.USER_AGENT}
+    session = aiohttp.ClientSession(timeout=timeout, headers=headers)
+    try:
+        upstream = await session.get(url, allow_redirects=True)
+    except Exception as exc:
+        await session.close()
+        logger.warning("Direct MP3 stream connect failed: %s", exc)
+        return _error(502, "Audio yuklab bo‘lmadi.", "download_failed")
+    if upstream.status != 200:
+        upstream.release()
+        await session.close()
+        return _error(502, "Audio yuklab bo‘lmadi.", "download_failed")
+    response_headers = {"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"}
+    if clean_mp3:
+        filename = _safe_filename(
+            str(result.get("title") or "melody"),
+            str(result.get("performer") or result.get("artist") or ""),
+        )
+        response_headers["Content-Disposition"] = f'attachment; filename="{filename}"'
+    response = web.StreamResponse(status=200, headers=response_headers)
+    response.content_type = "audio/mpeg"
+    await response.prepare(request)
+    try:
+        async for chunk in upstream.content.iter_chunked(64 * 1024):
+            await response.write(chunk)
+    except Exception as exc:
+        logger.debug("Direct MP3 stream interrupted: %s", exc)
+    finally:
+        upstream.close()
+        await session.close()
+    return response
+
+
 async def _serve_track(request: web.Request, config: Config, clean_mp3: bool) -> web.StreamResponse:
-    user_id = _user_id_from_request(request, config)
-    if user_id is None:
-        return _error(401, "Telegram initData tekshiruvidan o‘tmadi.", "unauthorized")
+    request_user_id = _user_id_from_request(request, config)
     token = request.match_info.get("token") or ""
     entry = _TRACK_TOKENS.get(token)
     if entry is None:
         return _error(404, "Trek eskirgan. Qaytadan qidiring.", "not_found")
     token_user_id, result = entry
-    if int(token_user_id) != int(user_id):
+    if int(token_user_id) != 0 and int(token_user_id) != int(request_user_id or 0):
         return _error(403, "Bu trek boshqa foydalanuvchiga tegishli.", "forbidden")
+    direct_url = str(result.get("direct_url") or "")
+    if result.get("source") == "hitmotop" and direct_url:
+        return await _stream_direct_mp3(request, direct_url, result, clean_mp3)
     workdir = Path(tempfile.mkdtemp(prefix="melody-miniapp-"))
     try:
         path, info = await downloader.download_track(result, str(workdir))
@@ -193,16 +235,17 @@ def register_miniapp_routes(app: web.Application, config: Config) -> None:
         return web.FileResponse(html_path)
 
     async def api_search(request: web.Request) -> web.JSONResponse:
-        user_id = _user_id_from_request(request, config)
-        if user_id is None:
-            return _error(401, "Telegram ichidan oching.", "unauthorized")
+        raw_user_id = _user_id_from_request(request, config)
+        user_id = int(raw_user_id or 0)
         query = (request.query.get("q") or "").strip()[:300]
         if not query:
             return _error(400, "So‘rov bo‘sh.", "empty_query")
         use_ai = (request.query.get("ai") or "0") in ("1", "true", "yes")
         parsed = parse_intent_heuristic(query)
         if use_ai:
-            active = int(user_id) == config.admin_id or await is_ai_active(int(user_id))
+            if raw_user_id is None:
+                return _error(401, "AI rejim uchun Telegram ichidan oching.", "unauthorized")
+            active = int(raw_user_id) == config.admin_id or await is_ai_active(int(raw_user_id))
             ai_global = str(await get_setting("ai_enabled", "1") or "1") == "1"
             if not ai_global:
                 return web.json_response({"ok": False, "error": "ai_off", "message": "AI vaqtincha o‘chirildi."}, status=403)
@@ -298,9 +341,7 @@ def register_miniapp_routes(app: web.Application, config: Config) -> None:
         )
 
     async def api_chat(request: web.Request) -> web.JSONResponse:
-        user_id = _user_id_from_request(request, config)
-        if user_id is None:
-            return _error(401, "Telegram ichidan oching.", "unauthorized")
+        raw_user_id = _user_id_from_request(request, config)
         try:
             body = await request.json()
         except Exception:
@@ -308,6 +349,9 @@ def register_miniapp_routes(app: web.Application, config: Config) -> None:
         mode = str(body.get("mode") or "simple").strip().lower()
         if mode not in ("simple", "music", "ai"):
             mode = "simple"
+        if mode == "ai" and raw_user_id is None:
+            return _error(401, "AI rejim uchun Telegram ichidan oching.", "unauthorized")
+        user_id = int(raw_user_id or 0)
         text = str(body.get("text") or "").strip()[:1000]
         if not text:
             return _error(400, "Xabar bo‘sh.", "empty_text")
@@ -386,11 +430,12 @@ def register_miniapp_routes(app: web.Application, config: Config) -> None:
             logger.exception("Mini App chat failed: %s", exc)
             return _error(502, "Chatda xatolik yuz berdi.", "chat_failed")
 
-        try:
-            await record_ai_conversation(int(user_id), "user", text)
-            await record_ai_conversation(int(user_id), "assistant", reply[:500])
-        except Exception as exc:
-            logger.debug("Chat history record failed: %s", exc)
+        if raw_user_id is not None:
+            try:
+                await record_ai_conversation(int(user_id), "user", text)
+                await record_ai_conversation(int(user_id), "assistant", reply[:500])
+            except Exception as exc:
+                logger.debug("Chat history record failed: %s", exc)
         public = [_public_result(int(user_id), item, config.bot_token) for item in results[:20]]
         return web.json_response({"ok": True, "reply": reply, "intent": intent_name, "mode": mode, "results": public})
 
@@ -401,9 +446,7 @@ def register_miniapp_routes(app: web.Application, config: Config) -> None:
         return await _serve_track(request, config, clean_mp3=True)
 
     async def api_mp3_link(request: web.Request) -> web.StreamResponse:
-        user_id = _user_id_from_request(request, config)
-        if user_id is None:
-            return _error(401, "Telegram ichidan oching.", "unauthorized")
+        _raw_user_id = _user_id_from_request(request, config)
         try:
             body = await request.json()
         except Exception:
@@ -433,9 +476,7 @@ def register_miniapp_routes(app: web.Application, config: Config) -> None:
             return _error(502, "MP3 tayyorlab bo‘lmadi.", "download_failed")
 
     async def api_mp3_upload(request: web.Request) -> web.StreamResponse:
-        user_id = _user_id_from_request(request, config)
-        if user_id is None:
-            return _error(401, "Telegram ichidan oching.", "unauthorized")
+        _raw_user_id = _user_id_from_request(request, config)
         try:
             reader = await request.multipart()
             part = await reader.next()

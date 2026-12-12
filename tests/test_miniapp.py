@@ -89,7 +89,10 @@ class TestMiniAppRoutes(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("is_admin", payload)
 
                 chat_no_auth = await client.post("/api/chat", json={"mode": "simple", "text": "salom"})
-                self.assertEqual(chat_no_auth.status, 401)
+                self.assertEqual(chat_no_auth.status, 200)
+
+                ai_no_auth = await client.post("/api/chat", json={"mode": "ai", "text": "salom"})
+                self.assertEqual(ai_no_auth.status, 401)
 
                 chat = await client.post(
                     "/api/chat",
