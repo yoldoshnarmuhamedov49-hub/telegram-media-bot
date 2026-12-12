@@ -17,7 +17,7 @@ from aiohttp import web
 from bot.config import load_config
 from bot.constants import ALLOWED_UPDATES
 from bot.database import close_db, init_db
-from bot.handlers import admin, fallback, media, search, shazam, start
+from bot.handlers import admin, ai_handler, fallback, media, search, shazam, start
 from bot.middlewares.subscription import SubscriptionMiddleware
 from bot.middlewares.user import UserMiddleware
 from bot.services.broadcast import hourly_promo_loop
@@ -50,6 +50,7 @@ def _setup_dispatcher() -> Dispatcher:
     # Shazam media, URL downloader, text music search, fallback last.
     dp.include_router(start.router)
     dp.include_router(admin.router)
+    dp.include_router(ai_handler.router)
     dp.include_router(media.router)
     dp.include_router(shazam.router)
     dp.include_router(search.router)

@@ -25,7 +25,7 @@ from bot.database import (
     get_setting,
     upsert_known_chat,
 )
-from bot.keyboards import admin_reply_keyboard
+from bot.keyboards import admin_reply_keyboard, user_main_reply_keyboard
 from bot.services.subscriptions import (
     missing_subscription_keyboard,
     missing_subscription_text,
@@ -99,7 +99,7 @@ async def _notify_admin_known(bot: Bot, known) -> None:
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
     name = message.from_user.first_name if message.from_user else "do'stim"
-    markup = None
+    markup = user_main_reply_keyboard(include_admin=False)
     if message.from_user and message.from_user.id == _config.admin_id:
         auto_raw = await get_setting("auto_broadcast_mode", "0")
         markup = admin_reply_keyboard(auto_on=str(auto_raw or "0") == "1")

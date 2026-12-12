@@ -33,7 +33,10 @@ from bot.constants import (
     ADMIN_TEXT_CANCEL,
     ADMIN_TEXT_PANEL,
     ADMIN_TEXT_STATS,
+    SETTING_AI_ENABLED,
     SETTING_CAPTION_AD,
+    SETTING_MUSIC_SEARCH_ENABLED,
+    SETTING_RECOGNITION_ENABLED,
 )
 from bot.database import (
     add_channel,
@@ -42,6 +45,7 @@ from bot.database import (
     delete_channel,
     delete_setting,
     dump_all_tables,
+    get_ai_stats,
     get_channels,
     get_known_chat,
     get_known_chats,
@@ -73,6 +77,7 @@ from bot.services.broadcast import (
     run_broadcast,
     send_hourly_promo,
 )
+from bot.services.cache_service import clear_all_caches
 from bot.services.subscriptions import bot_is_admin_for_channel
 from bot.states import BroadcastStates, SettingsStates, SubscriptionStates
 from bot.utils import esc, human_size, parse_button_lines, safe_delete, utcnow
@@ -1163,6 +1168,83 @@ async def admin_auto_broadcast(message: Message, bot: Bot) -> None:
     except Exception as exc:
         logger.exception("Auto broadcast failed: %s", exc)
         await message.answer("❌ Avto-rassilka xatosi yuz berdi.")
+
+
+async def _ai_controls_text() -> str:
+    ai_on = str(await get_setting(SETTING_AI_ENABLED, "1") or "1") == "1"
+    search_on = str(await get_setting(SETTING_MUSIC_SEARCH_ENABLED, "1") or "1") == "1"
+    recognition_on = str(await get_setting(SETTING_RECOGNITION_ENABLED, "1") or "1") == "1"
+    return (
+        "🤖 <b>AI va qidiruv boshqaruvi</b>\n\n"
+        f"AI: <b>{'ON' if ai_on else 'OFF'}</b>\n"
+        f"Musiqa qidiruvi: <b>{'ON' if search_on else 'OFF'}</b>\n"
+        f"Audio recognition: <b>{'ON' if recognition_on else 'OFF'}</b>\n\n"
+        "Tugmalar orqali yoqib/o'chiring. Eski admin panel funksiyalari saqlanadi."
+    )
+
+
+@router.callback_query(F.data == "adm:ai")
+async def admin_ai_toggle(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    current = str(await get_setting(SETTING_AI_ENABLED, "1") or "1") == "1"
+    await set_setting(SETTING_AI_ENABLED, "0" if current else "1")
+    await _edit(callback, await _ai_controls_text(), back_to_admin_keyboard())
+    await callback.answer("Saqlandi ✅")
+
+
+@router.callback_query(F.data == "adm:search_toggle")
+async def admin_search_toggle(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    current = str(await get_setting(SETTING_MUSIC_SEARCH_ENABLED, "1") or "1") == "1"
+    await set_setting(SETTING_MUSIC_SEARCH_ENABLED, "0" if current else "1")
+    await _edit(callback, await _ai_controls_text(), back_to_admin_keyboard())
+    await callback.answer("Saqlandi ✅")
+
+
+@router.callback_query(F.data == "adm:rec_toggle")
+async def admin_recognition_toggle(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    current = str(await get_setting(SETTING_RECOGNITION_ENABLED, "1") or "1") == "1"
+    await set_setting(SETTING_RECOGNITION_ENABLED, "0" if current else "1")
+    await _edit(callback, await _ai_controls_text(), back_to_admin_keyboard())
+    await callback.answer("Saqlandi ✅")
+
+
+@router.callback_query(F.data == "adm:ai_stats")
+async def admin_ai_stats(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    stats = await get_ai_stats()
+    popular_lines = ["• Hozircha yo‘q"]
+    if stats.get("popular_tracks"):
+        popular_lines = [
+            f"• {esc(item['title'])} — {esc(item['performer'])} ({int(item['count'])})"
+            for item in stats["popular_tracks"]
+        ]
+    text = (
+        "📈 <b>AI va qidiruv statistikasi</b>\n\n"
+        f"AI so‘rovlar (jami): <b>{stats['ai_usage_total']}</b>\n"
+        f"AI so‘rovlar (24s): <b>{stats['ai_usage_24h']}</b>\n"
+        f"AI provayder xatolari: <b>{stats['ai_provider_errors']}</b>\n"
+        f"Qidiruvlar (jami): <b>{stats['searches_total']}</b>\n"
+        f"Bo‘sh qidiruvlar: <b>{stats['failed_searches']}</b>\n\n"
+        "Mashhur sevimlilar:\n" + "\n".join(popular_lines)
+    )
+    await _edit(callback, text, back_to_admin_keyboard())
+    await callback.answer()
+
+
+@router.callback_query(F.data == "adm:clear_cache")
+async def admin_clear_cache(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.clear()
+    await callback.answer("🧹 Cache tozalanmoqda...")
+    counts = await clear_all_caches()
+    text = (
+        "🧹 <b>Cache tozalandi</b>\n\n"
+        f"Audio cache: <b>{counts.get('audio_cache', 0)}</b>\n"
+        f"Media cache: <b>{counts.get('media_cache', 0)}</b>\n"
+        "Qidiruv xotira keshi ham tozalandi."
+    )
+    await _edit(callback, text, back_to_admin_keyboard())
 
 
 @router.callback_query(F.data.startswith("adm:"))

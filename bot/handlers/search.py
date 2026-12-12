@@ -8,9 +8,20 @@ import tempfile
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import StateFilter
-from aiogram.types import CallbackQuery, FSInputFile, Message
+from aiogram.types import (
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
-from bot.constants import SEARCH_PAGE_SIZE, SETTING_CAPTION_AD
+from bot.config import load_config
+from bot.constants import (
+    SEARCH_PAGE_SIZE,
+    SETTING_CAPTION_AD,
+    SETTING_MUSIC_SEARCH_ENABLED,
+)
 from bot.database import (
     delete_audio_cache,
     get_audio_cache,
@@ -19,14 +30,18 @@ from bot.database import (
     save_audio_cache,
     update_session_data,
 )
-from bot.keyboards import music_page_keyboard
+from bot.keyboards import music_page_keyboard, playlist_controls_keyboard
 from bot.services import downloader
+from bot.services.ai_engine import parse_intent_heuristic
 from bot.services.music_ui import render_music_page, send_music_results
+from bot.services.playlist_engine import create_ai_playlist, format_playlist_text
+from bot.services.recommendation_engine import get_recommendations
 from bot.services.sessions import get_owned_session, set_music_page
 from bot.utils import extract_url, make_caption, safe_delete
 
 logger = logging.getLogger(__name__)
 router = Router(name="search")
+_config = load_config()
 
 
 @router.message(StateFilter(None), F.chat.type == "private", F.text, ~F.text.startswith("/"))
@@ -37,8 +52,43 @@ async def search_message(message: Message, bot: Bot) -> None:
     if extract_url(text):
         return
     query = text[:300]
+    if message.from_user and message.from_user.id != _config.admin_id:
+        search_enabled = str(await get_setting(SETTING_MUSIC_SEARCH_ENABLED, "1") or "1") == "1"
+        if not search_enabled:
+            await message.answer("🔎 Musiqa qidiruvi vaqtincha o'chirilgan.")
+            return
+    parsed = parse_intent_heuristic(query)
     wait_message = await message.reply("⏳")
     try:
+        if parsed.intent == "playlist":
+            playlist, tracks, _parsed = await create_ai_playlist(
+                query,
+                user_id=message.from_user.id,
+                intent=parsed,
+            )
+            await message.answer(
+                format_playlist_text(playlist, tracks),
+                reply_markup=playlist_controls_keyboard(int(playlist.id), 1, len(tracks)),
+            )
+            return
+        if parsed.intent in ("recommend", "similar"):
+            ai_results, _ai_parsed = await get_recommendations(
+                query,
+                user_id=message.from_user.id,
+                intent=parsed,
+            )
+            if not ai_results:
+                await message.answer("❌ Mos musiqa topilmadi. Boshqacha nom yozib ko'ring.")
+                return
+            await send_music_results(
+                bot=bot,
+                chat_id=message.chat.id,
+                user_id=message.from_user.id,
+                query=query,
+                results=ai_results,
+                source="ai",
+            )
+            return
         results, background = await downloader.search_first_page(query)
         if not results and background is not None:
             results = await background
@@ -91,8 +141,18 @@ async def _upload_action_loop(bot: Bot, chat_id: int) -> None:
         await asyncio.sleep(4)
 
 
-async def _send_track(bot: Bot, chat_id: int, result: dict) -> None:
+async def _send_track(
+    bot: Bot,
+    chat_id: int,
+    result: dict,
+    favorite_callback: str | None = None,
+) -> None:
     signature = await get_setting(SETTING_CAPTION_AD)
+    favorite_markup = None
+    if favorite_callback:
+        favorite_markup = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text="❤️ Saqlash", callback_data=favorite_callback)]]
+        )
     track_key = str(result.get("id") or "")
     cached = await get_audio_cache(track_key) if track_key else None
     if cached is not None:
@@ -106,6 +166,7 @@ async def _send_track(bot: Bot, chat_id: int, result: dict) -> None:
                 performer=(cached.performer or None),
                 duration=int(cached.duration or 0) or None,
                 caption=make_caption(None, signature),
+                reply_markup=favorite_markup,
             )
             await record_download("music")
             return
@@ -137,6 +198,7 @@ async def _send_track(bot: Bot, chat_id: int, result: dict) -> None:
             duration=duration or None,
             thumbnail=FSInputFile(thumbnail) if thumbnail else None,
             caption=make_caption(None, signature),
+            reply_markup=favorite_markup,
         )
         if getattr(sent, "audio", None) is not None and track_key:
             await save_audio_cache(
@@ -226,7 +288,12 @@ async def music_callback(callback: CallbackQuery, bot: Bot) -> None:
         return
     wait_message = await callback.message.answer("⏳")
     try:
-        await _send_track(bot, callback.message.chat.id, results[index])
+        await _send_track(
+            bot,
+            callback.message.chat.id,
+            results[index],
+            favorite_callback=f"fav:add:{session_id}:{local_number}",
+        )
     except downloader.FileTooLargeError:
         await callback.message.answer(
             "❌ Audio fayl 50 MB dan katta. Boshqa trekni tanlab ko'ring."

@@ -8,14 +8,16 @@ from aiogram import Bot, F, Router
 from aiogram.filters import StateFilter
 from aiogram.types import Message
 
-from bot.constants import MAX_BOT_DOWNLOAD
-from bot.database import record_download
+from bot.config import load_config
+from bot.constants import MAX_BOT_DOWNLOAD, SETTING_RECOGNITION_ENABLED
+from bot.database import get_setting, record_download
 from bot.services import downloader, shazam
 from bot.services.music_ui import send_music_results
 from bot.utils import esc, safe_delete
 
 logger = logging.getLogger(__name__)
 router = Router(name="shazam")
+_config = load_config()
 
 MEDIA_FILTER = (
     F.video
@@ -45,6 +47,11 @@ async def shazam_media(message: Message, bot: Bot) -> None:
     )
     if media is None:
         return
+    if message.from_user and message.from_user.id != _config.admin_id:
+        recognition_enabled = str(await get_setting(SETTING_RECOGNITION_ENABLED, "1") or "1") == "1"
+        if not recognition_enabled:
+            await message.reply("🎧 Audio recognition vaqtincha o'chirilgan.")
+            return
     file_size = getattr(media, "file_size", None) or 0
     if file_size > MAX_BOT_DOWNLOAD:
         await message.reply(

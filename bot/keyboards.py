@@ -128,6 +128,15 @@ def admin_panel_keyboard() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="📢 Hammaga xabar (Rassilka)", callback_data="adm:bc")],
             [InlineKeyboardButton(text="🔐 Majburiy obuna", callback_data="adm:subs")],
             [InlineKeyboardButton(text="⏰ Soatlik reklama", callback_data="adm:promo")],
+            [InlineKeyboardButton(text="🤖 AI", callback_data="adm:ai")],
+            [
+                InlineKeyboardButton(text="🔎 Search ON/OFF", callback_data="adm:search_toggle"),
+                InlineKeyboardButton(text="🎧 Recognition ON/OFF", callback_data="adm:rec_toggle"),
+            ],
+            [
+                InlineKeyboardButton(text="📈 AI usage", callback_data="adm:ai_stats"),
+                InlineKeyboardButton(text="🧹 Cache tozalash", callback_data="adm:clear_cache"),
+            ],
             [InlineKeyboardButton(text="📌 Reklama imzosi (Caption)", callback_data="adm:sign")],
             [InlineKeyboardButton(text="🍪 Cookies.txt yangilash", callback_data="adm:cookies")],
             [InlineKeyboardButton(text="💾 Baza zahirasi (Backup)", callback_data="adm:backup")],
@@ -285,5 +294,83 @@ def promo_test_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="📩 Murojaat qilish", url="https://t.me/THE_VENOX")]
+        ]
+    )
+
+
+def user_main_reply_keyboard(include_admin: bool = False) -> ReplyKeyboardMarkup:
+    rows = [
+        [KeyboardButton(text="🎵 MUSIC SEARCH")],
+        [KeyboardButton(text="🤖 AI MUSIC ASSISTANT"), KeyboardButton(text="✨ AI RECOMMENDATIONS")],
+        [KeyboardButton(text="🎧 AUDIO RECOGNITION"), KeyboardButton(text="📀 AI PLAYLIST CREATOR")],
+        [KeyboardButton(text="❤️ FAVORITES"), KeyboardButton(text="🕘 SEARCH HISTORY")],
+        [KeyboardButton(text="⚙️ SETTINGS")],
+    ]
+    if include_admin:
+        rows.append([KeyboardButton(text="⚙️ Admin Panel"), KeyboardButton(text="📊 Statistika")])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, one_time_keyboard=False)
+
+
+def ai_mood_keyboard(mode: str = "recommend") -> InlineKeyboardMarkup:
+    prefix = "pl" if mode == "playlist" else "ai"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🔥 Energetic", callback_data=f"{prefix}:mood:energetic"),
+                InlineKeyboardButton(text="🌙 Relax", callback_data=f"{prefix}:mood:relax"),
+            ],
+            [
+                InlineKeyboardButton(text="❤️ Romantic", callback_data=f"{prefix}:mood:romantic"),
+                InlineKeyboardButton(text="🎮 Gaming", callback_data=f"{prefix}:mood:gaming"),
+            ],
+            [
+                InlineKeyboardButton(text="🚗 Driving", callback_data=f"{prefix}:mood:driving"),
+                InlineKeyboardButton(text="🎧 Random", callback_data=f"{prefix}:mood:random"),
+            ],
+        ]
+    )
+
+
+def playlist_controls_keyboard(playlist_id: int, position: int, total: int) -> InlineKeyboardMarkup:
+    safe_position = max(1, min(int(position or 1), max(1, int(total or 1))))
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="▶️ Play/Open", callback_data=f"pl:open:{playlist_id}:{safe_position}"),
+            ],
+            [
+                InlineKeyboardButton(text="⬅️ Prev", callback_data=f"pl:prev:{playlist_id}:{safe_position}"),
+                InlineKeyboardButton(text="➡️ Next", callback_data=f"pl:next:{playlist_id}:{safe_position}"),
+            ],
+            [
+                InlineKeyboardButton(text="🔀 Shuffle", callback_data=f"pl:shuffle:{playlist_id}"),
+                InlineKeyboardButton(text="🗑 Remove", callback_data=f"pl:remove:{playlist_id}:{safe_position}"),
+            ],
+            [
+                InlineKeyboardButton(text="💾 Save", callback_data=f"pl:save:{playlist_id}"),
+                InlineKeyboardButton(text="📤 Share", callback_data=f"pl:share:{playlist_id}"),
+            ],
+        ]
+    )
+
+
+def favorites_keyboard(favorite_ids: list[int]) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for index, favorite_id in enumerate(favorite_ids[:10], start=1):
+        rows.append(
+            [InlineKeyboardButton(text=f"▶️ {index}", callback_data=f"fav:play:{favorite_id}")]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else InlineKeyboardMarkup(inline_keyboard=[])
+
+
+def user_settings_keyboard(language: str = "") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🇺🇿 O‘zbek", callback_data="set:lang:uz"),
+                InlineKeyboardButton(text="🇷🇺 Русский", callback_data="set:lang:ru"),
+                InlineKeyboardButton(text="🇬🇧 English", callback_data="set:lang:en"),
+            ],
+            [InlineKeyboardButton(text="🧹 Tarixni tozalash", callback_data="set:clear_history")],
         ]
     )

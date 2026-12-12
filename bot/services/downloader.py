@@ -536,6 +536,10 @@ def _cache_set(query: str, results: list[dict[str, Any]]) -> None:
         _SEARCH_CACHE.pop(oldest, None)
 
 
+def clear_search_cache() -> None:
+    _SEARCH_CACHE.clear()
+
+
 def _source_tasks(query: str) -> dict[str, asyncio.Task[list[dict[str, Any]]]]:
     return {
         "soundcloud": asyncio.create_task(asyncio.to_thread(_search_soundcloud_sync, query)),

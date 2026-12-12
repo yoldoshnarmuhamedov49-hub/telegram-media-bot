@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import random
 import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -16,16 +17,23 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from bot.config import load_config
 from bot.constants import SESSION_TTL_HOURS
 from bot.models import (
+    AIConversation,
+    AIUsage,
     AudioCache,
     Base,
     BotSetting,
     Channel,
     ChatJoinRequest,
     DownloadStat,
+    FavoriteTrack,
     KnownChat,
     MediaCache,
+    Playlist,
+    PlaylistTrack,
+    SearchHistory,
     SessionData,
     User,
+    UserPreference,
 )
 from bot.utils import utcnow
 
@@ -38,6 +46,9 @@ DEFAULT_SETTINGS = {
     "hourly_promo_enabled": "1",
     "last_hourly_promo_ts": "0",
     "caption_ad": "",
+    "ai_enabled": "1",
+    "music_search_enabled": "1",
+    "recognition_enabled": "1",
 }
 
 EXPECTED_COLUMNS: dict[str, dict[str, str]] = {
@@ -648,6 +659,339 @@ async def cleanup_sessions() -> None:
     cutoff = utcnow() - timedelta(hours=SESSION_TTL_HOURS)
     async with session_scope() as session:
         await session.execute(delete(SessionData).where(SessionData.created_at < cutoff))
+
+
+def _safe_result_json(result: dict[str, Any]) -> dict[str, Any]:
+    safe: dict[str, Any] = {}
+    for key, value in dict(result or {}).items():
+        if isinstance(value, (str, int, float, bool)) or value is None:
+            safe[str(key)] = value
+        elif isinstance(value, list):
+            safe[str(key)] = [str(item) for item in value]
+        elif isinstance(value, dict):
+            safe[str(key)] = {str(k): str(v) for k, v in value.items()}
+        else:
+            safe[str(key)] = str(value)
+    return safe
+
+
+async def record_search_history(user_id: int, query: str, intent: str, results_count: int) -> None:
+    async with session_scope() as session:
+        session.add(
+            SearchHistory(
+                user_id=int(user_id),
+                query=str(query or "")[:1000],
+                intent=str(intent or "search")[:32],
+                results_count=int(results_count or 0),
+            )
+        )
+
+
+async def get_search_history(user_id: int, limit: int = 10) -> list[dict[str, Any]]:
+    async with session_scope() as session:
+        result = await session.execute(
+            select(SearchHistory)
+            .where(SearchHistory.user_id == int(user_id))
+            .order_by(SearchHistory.created_at.desc(), SearchHistory.id.desc())
+            .limit(max(1, int(limit)))
+        )
+        return [
+            {
+                "id": item.id,
+                "query": item.query,
+                "intent": item.intent,
+                "results_count": int(item.results_count or 0),
+                "created_at": item.created_at.isoformat() if item.created_at else "",
+            }
+            for item in result.scalars().all()
+        ]
+
+
+async def clear_search_history(user_id: int) -> int:
+    async with session_scope() as session:
+        result = await session.execute(
+            delete(SearchHistory).where(SearchHistory.user_id == int(user_id))
+        )
+        return int(result.rowcount or 0)
+
+
+async def add_favorite(user_id: int, result: dict[str, Any]) -> FavoriteTrack:
+    track_key = str(result.get("id") or "")
+    title = str(result.get("title") or "Audio")[:512]
+    performer = str(result.get("performer") or result.get("artist") or "")[:512]
+    try:
+        duration = int(result.get("duration") or 0)
+    except (TypeError, ValueError):
+        duration = 0
+    async with session_scope() as session:
+        existing = await session.execute(
+            select(FavoriteTrack).where(
+                FavoriteTrack.user_id == int(user_id),
+                FavoriteTrack.track_key == track_key,
+            )
+        )
+        favorite = existing.scalar_one_or_none()
+        if favorite is None:
+            favorite = FavoriteTrack(
+                user_id=int(user_id),
+                track_key=track_key,
+                title=title,
+                performer=performer,
+                duration=duration,
+                result_json=_safe_result_json(result),
+            )
+            session.add(favorite)
+        else:
+            favorite.title = title
+            favorite.performer = performer
+            favorite.duration = duration
+            favorite.result_json = _safe_result_json(result)
+        await session.flush()
+        return favorite
+
+
+async def get_favorites(user_id: int, limit: int = 20) -> list[FavoriteTrack]:
+    async with session_scope() as session:
+        result = await session.execute(
+            select(FavoriteTrack)
+            .where(FavoriteTrack.user_id == int(user_id))
+            .order_by(FavoriteTrack.created_at.desc(), FavoriteTrack.id.desc())
+            .limit(max(1, int(limit)))
+        )
+        return list(result.scalars().all())
+
+
+async def get_favorite(favorite_id: int, user_id: int) -> FavoriteTrack | None:
+    async with session_scope() as session:
+        favorite = await session.get(FavoriteTrack, int(favorite_id))
+        if favorite is None or int(favorite.user_id) != int(user_id):
+            return None
+        return favorite
+
+
+async def upsert_user_preference(
+    user_id: int,
+    *,
+    language: str | None = None,
+    genres: list[str] | None = None,
+    moods: list[str] | None = None,
+) -> UserPreference:
+    async with session_scope() as session:
+        pref = await session.get(UserPreference, int(user_id))
+        if pref is None:
+            pref = UserPreference(user_id=int(user_id), language=language or "", genres=genres or [], moods=moods or [])
+            session.add(pref)
+        else:
+            if language is not None:
+                pref.language = language
+            if genres is not None:
+                pref.genres = list(genres)
+            if moods is not None:
+                pref.moods = list(moods)
+            pref.updated_at = utcnow()
+        await session.flush()
+        return pref
+
+
+async def get_user_preference(user_id: int) -> dict[str, Any]:
+    async with session_scope() as session:
+        pref = await session.get(UserPreference, int(user_id))
+        if pref is None:
+            return {"language": "", "genres": [], "moods": []}
+        return {
+            "language": pref.language or "",
+            "genres": list(pref.genres or []),
+            "moods": list(pref.moods or []),
+        }
+
+
+async def create_playlist(
+    *,
+    user_id: int,
+    title: str,
+    mood: str,
+    language: str,
+    results: list[dict[str, Any]],
+) -> Playlist:
+    async with session_scope() as session:
+        playlist = Playlist(
+            user_id=int(user_id),
+            title=str(title or "AI Playlist")[:255],
+            mood=str(mood or "")[:64],
+            language=str(language or "")[:32],
+        )
+        session.add(playlist)
+        await session.flush()
+        seen: set[str] = set()
+        position = 0
+        for result in results:
+            track_key = str(result.get("id") or "")
+            if not track_key or track_key in seen:
+                continue
+            seen.add(track_key)
+            position += 1
+            try:
+                duration = int(result.get("duration") or 0)
+            except (TypeError, ValueError):
+                duration = 0
+            session.add(
+                PlaylistTrack(
+                    playlist_id=int(playlist.id),
+                    position=position,
+                    track_key=track_key,
+                    title=str(result.get("title") or "Audio")[:512],
+                    performer=str(result.get("performer") or result.get("artist") or "")[:512],
+                    duration=duration,
+                    result_json=_safe_result_json(result),
+                )
+            )
+        await session.flush()
+        return playlist
+
+
+async def get_playlists(user_id: int, limit: int = 10) -> list[Playlist]:
+    async with session_scope() as session:
+        result = await session.execute(
+            select(Playlist)
+            .where(Playlist.user_id == int(user_id))
+            .order_by(Playlist.created_at.desc(), Playlist.id.desc())
+            .limit(max(1, int(limit)))
+        )
+        return list(result.scalars().all())
+
+
+async def get_playlist(playlist_id: int, user_id: int) -> Playlist | None:
+    async with session_scope() as session:
+        playlist = await session.get(Playlist, int(playlist_id))
+        if playlist is None or int(playlist.user_id) != int(user_id):
+            return None
+        return playlist
+
+
+async def get_playlist_tracks(playlist_id: int) -> list[PlaylistTrack]:
+    async with session_scope() as session:
+        result = await session.execute(
+            select(PlaylistTrack)
+            .where(PlaylistTrack.playlist_id == int(playlist_id))
+            .order_by(PlaylistTrack.position, PlaylistTrack.id)
+        )
+        return list(result.scalars().all())
+
+
+async def remove_playlist_track(playlist_id: int, position: int) -> bool:
+    async with session_scope() as session:
+        tracks = list(
+            (
+                await session.execute(
+                    select(PlaylistTrack)
+                    .where(PlaylistTrack.playlist_id == int(playlist_id))
+                    .order_by(PlaylistTrack.position, PlaylistTrack.id)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        target = None
+        for track in tracks:
+            if int(track.position) == int(position):
+                target = track
+                break
+        if target is None:
+            return False
+        await session.delete(target)
+        await session.flush()
+        remaining = [track for track in tracks if track.id != target.id]
+        for index, track in enumerate(remaining, start=1):
+            track.position = index
+        return True
+
+
+async def shuffle_playlist(playlist_id: int) -> bool:
+    async with session_scope() as session:
+        result = await session.execute(
+            select(PlaylistTrack)
+            .where(PlaylistTrack.playlist_id == int(playlist_id))
+            .order_by(PlaylistTrack.position, PlaylistTrack.id)
+        )
+        tracks = list(result.scalars().all())
+        if not tracks:
+            return False
+        random.shuffle(tracks)
+        for index, track in enumerate(tracks, start=1):
+            track.position = index
+        return True
+
+
+async def record_ai_conversation(user_id: int, role: str, content: str) -> None:
+    async with session_scope() as session:
+        session.add(
+            AIConversation(
+                user_id=int(user_id),
+                role=str(role or "user")[:16],
+                content=str(content or "")[:4000],
+            )
+        )
+
+
+async def record_ai_usage(provider: str, model: str, success: bool) -> None:
+    async with session_scope() as session:
+        session.add(
+            AIUsage(
+                provider=str(provider or "")[:64],
+                model=str(model or "")[:128],
+                success=bool(success),
+            )
+        )
+
+
+async def get_ai_stats() -> dict[str, Any]:
+    now = utcnow()
+    async with session_scope() as session:
+        total_usage = (await session.execute(select(func.count()).select_from(AIUsage))).scalar_one()
+        failed_usage = (
+            await session.execute(select(func.count()).select_from(AIUsage).where(AIUsage.success.is_(False)))
+        ).scalar_one()
+        usage_24h = (
+            await session.execute(
+                select(func.count()).select_from(AIUsage).where(AIUsage.created_at >= now - timedelta(hours=24))
+            )
+        ).scalar_one()
+        failed_searches = (
+            await session.execute(
+                select(func.count()).select_from(SearchHistory).where(SearchHistory.results_count == 0)
+            )
+        ).scalar_one()
+        total_searches = (await session.execute(select(func.count()).select_from(SearchHistory))).scalar_one()
+        popular_rows = await session.execute(
+            select(FavoriteTrack.title, FavoriteTrack.performer, func.count())
+            .group_by(FavoriteTrack.title, FavoriteTrack.performer)
+            .order_by(func.count().desc())
+            .limit(5)
+        )
+        popular = [
+            {"title": str(row[0] or ""), "performer": str(row[1] or ""), "count": int(row[2])}
+            for row in popular_rows.all()
+        ]
+        return {
+            "ai_usage_total": int(total_usage),
+            "ai_usage_24h": int(usage_24h),
+            "ai_provider_errors": int(failed_usage),
+            "searches_total": int(total_searches),
+            "failed_searches": int(failed_searches),
+            "popular_tracks": popular,
+        }
+
+
+async def cleanup_caches() -> dict[str, int]:
+    cutoff = utcnow() - timedelta(days=30)
+    counts: dict[str, int] = {}
+    async with session_scope() as session:
+        audio_result = await session.execute(delete(AudioCache).where(AudioCache.created_at < cutoff))
+        counts["audio_cache"] = int(audio_result.rowcount or 0)
+        media_result = await session.execute(delete(MediaCache).where(MediaCache.created_at < cutoff))
+        counts["media_cache"] = int(media_result.rowcount or 0)
+    await cleanup_sessions()
+    return counts
 
 
 async def dump_all_tables() -> dict[str, list[dict[str, Any]]]:
