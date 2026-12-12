@@ -190,7 +190,8 @@ async def _serve_track(request: web.Request, config: Config, clean_mp3: bool) ->
     if int(token_user_id) != 0 and int(token_user_id) != int(request_user_id or 0):
         return _error(403, "Bu trek boshqa foydalanuvchiga tegishli.", "forbidden")
     direct_url = str(result.get("direct_url") or "")
-    if result.get("source") == "hitmotop" and direct_url:
+    direct_source = str(result.get("source") or "")
+    if direct_url and (direct_source == "hitmotop" or (direct_source == "audius" and not clean_mp3)):
         streamed = await _stream_direct_mp3(request, direct_url, result, clean_mp3)
         if streamed is not None:
             return streamed

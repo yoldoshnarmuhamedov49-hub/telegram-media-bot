@@ -674,7 +674,7 @@ async function autoLoad() {
       els.queueStatus.textContent = "🎵 Navbat tayyor — tinglash uchun ▶️ ni bosing.";
       return;
     }
-    const preferred = items.findIndex(it => it.source === "hitmotop" && it.token);
+    const preferred = items.findIndex(it => (it.source === "hitmotop" || it.source === "audius") && it.token);
     await playQueueIndex(preferred >= 0 ? preferred : 0);
   } catch (e) {
     els.queueStatus.textContent = "Avto yuklash bo‘lmadi — qidiruvga yozing.";

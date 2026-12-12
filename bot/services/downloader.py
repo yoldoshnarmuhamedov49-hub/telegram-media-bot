@@ -478,7 +478,13 @@ async def _search_audius(query: str) -> list[dict[str, Any]]:
         album_obj = item.get("album")
         album_name = str(album_obj.get("name") or album_obj.get("title") or "") if isinstance(album_obj, dict) else str(album_obj or "")
         thumbnail = artwork.get("150x150") or artwork.get("480x480") or item.get("artwork_url")
-        track_id = str(item.get("id") or hashlib.sha256((title + performer).encode("utf-8")).hexdigest()[:16])
+        raw_id = str(item.get("id") or "")
+        track_id = raw_id or hashlib.sha256((title + performer).encode("utf-8")).hexdigest()[:16]
+        stream_url = (
+            f"https://discoveryprovider.audius.co/v1/tracks/{raw_id}/stream?app_name=MelodyMusicBot"
+            if raw_id
+            else None
+        )
         results.append(
             {
                 "id": f"au:{track_id}",
@@ -488,7 +494,7 @@ async def _search_audius(query: str) -> list[dict[str, Any]]:
                 "duration": _duration_int(item.get("duration")),
                 "url": str(item.get("permalink") or ""),
                 "webpage_url": str(item.get("permalink") or ""),
-                "direct_url": None,
+                "direct_url": stream_url,
                 "thumbnail": thumbnail,
                 "album": album_name,
                 "source": "audius",
@@ -986,39 +992,67 @@ async def _download_fallback_once(result: dict[str, Any], directory: str) -> tup
     query = f"{performer} {title}".strip() or title
     if not query:
         raise MediaDownloadError("Fallback uchun so'rov topilmadi.")
+    priority = {"hitmotop": 0, "audius": 1, "soundcloud": 2, "youtube": 3}
+
+    def _ordered(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        indexed = list(enumerate(items))
+        indexed.sort(
+            key=lambda pair: (
+                0 if str(pair[1].get("id")) != str(result.get("id")) else 1,
+                priority.get(str(pair[1].get("source") or ""), 4),
+                pair[0],
+            )
+        )
+        return [item for _index, item in indexed]
+
+    async def _try_candidates(
+        items: list[dict[str, Any]],
+        tried: set[str],
+        limit: int,
+    ) -> tuple[tuple[Path, dict[str, Any]] | None, Exception | None]:
+        last_exc: Exception | None = None
+        attempted = 0
+        for candidate in _ordered(items):
+            candidate_id = str(candidate.get("id") or "")
+            if candidate_id in tried:
+                continue
+            tried.add(candidate_id)
+            attempted += 1
+            if attempted > limit:
+                break
+            try:
+                path, info = await _download_result_once(candidate, directory)
+                merged = dict(info)
+                if title:
+                    merged["title"] = title
+                if performer:
+                    merged["performer"] = performer
+                    merged["uploader"] = performer
+                    merged["artist"] = performer
+                return (path, merged), None
+            except FileTooLargeError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                continue
+        return None, last_exc
+
     candidates, bg_task = await search_first_page(query, limit=30)
-    if bg_task is not None and len(candidates) < 10:
+    tried: set[str] = set()
+    pair, last_exc = await _try_candidates(candidates, tried, limit=6)
+    if pair is not None:
+        return pair
+    if bg_task is not None:
         try:
-            candidates = await asyncio.wait_for(bg_task, timeout=3)
+            full_candidates = await asyncio.wait_for(bg_task, timeout=6)
         except Exception as exc:
             logger.debug("Fallback background search skipped: %s", exc)
-    priority = {"hitmotop": 0, "soundcloud": 1, "youtube": 2, "audius": 3}
-    indexed = list(enumerate(candidates))
-    indexed.sort(
-        key=lambda pair: (
-            0 if str(pair[1].get("id")) != str(result.get("id")) else 1,
-            priority.get(str(pair[1].get("source") or ""), 4),
-            pair[0],
-        )
-    )
-    ordered = [item for _index, item in indexed]
-    last_exc: Exception | None = None
-    for candidate in ordered[:12]:
-        try:
-            path, info = await _download_result_once(candidate, directory)
-            merged = dict(info)
-            if title:
-                merged["title"] = title
-            if performer:
-                merged["performer"] = performer
-                merged["uploader"] = performer
-                merged["artist"] = performer
-            return path, merged
-        except FileTooLargeError:
-            raise
-        except Exception as exc:
-            last_exc = exc
-            continue
+            full_candidates = []
+        pair, last_exc2 = await _try_candidates(full_candidates, tried, limit=10)
+        if pair is not None:
+            return pair
+        if last_exc2 is not None:
+            last_exc = last_exc2
     raise MediaDownloadError(str(last_exc or "Fallback trek topilmadi."))
 
 

@@ -14,8 +14,8 @@ _SOURCE_BONUS = {
     "hitmotop": 12.0,
     "youtube": 11.0,
     "soundcloud": 10.0,
-    "deezer": 6.0,
-    "audius": 6.0,
+    "deezer": 3.0,
+    "audius": 9.0,
     "musicbrainz": 5.0,
     "itunes": 5.0,
 }
