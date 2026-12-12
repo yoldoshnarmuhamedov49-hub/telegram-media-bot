@@ -275,7 +275,18 @@ def register_miniapp_routes(app: web.Application, config: Config) -> None:
             results, used_intent = await search_music_intelligent(query, user_id=int(user_id), intent=parsed)
             intent_name = used_intent.intent
         else:
-            results, _background = await downloader.search_first_page(query, limit=20)
+            results, background = await downloader.search_first_page(query, limit=20)
+            has_direct = any(
+                str(item.get("source") or "") in ("hitmotop", "audius") and item.get("direct_url")
+                for item in results
+            )
+            if background is not None and not has_direct:
+                try:
+                    full_results = await asyncio.wait_for(background, timeout=6)
+                    if full_results:
+                        results = full_results
+                except Exception as exc:
+                    logger.debug("Mini App background search wait skipped: %s", exc)
             intent_name = parsed.intent
         public = [_public_result(int(user_id), item, config.bot_token) for item in results[:20]]
         return web.json_response({"ok": True, "intent": intent_name, "results": public})

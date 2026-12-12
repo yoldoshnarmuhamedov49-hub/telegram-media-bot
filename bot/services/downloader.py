@@ -605,7 +605,7 @@ async def _complete_search(
     if pending_by_name:
         done_names, pending_names = await asyncio.wait(
             set(pending_by_name.values()),
-            timeout=3,
+            timeout=8,
         )
         for name, task in pending_by_name.items():
             if task in done_names:
