@@ -11,7 +11,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import BotCommand
+from aiogram.types import BotCommand, MenuButtonWebApp, WebAppInfo
 from aiohttp import web
 
 from bot.config import load_config
@@ -135,6 +135,13 @@ async def _run() -> None:
                 drop_pending_updates=True,
             )
             logger.info("Webhook set to %s", config.webhook_url)
+            try:
+                miniapp_url = config.webhook_url.rsplit("/webhook", 1)[0] + "/app"
+                await bot.set_chat_menu_button(
+                    menu_button=MenuButtonWebApp(text="🎵 Mini App", web_app=WebAppInfo(url=miniapp_url))
+                )
+            except Exception as exc:
+                logger.warning("Mini App menu button set failed: %s", exc)
             await stop_event.wait()
         else:
             await bot.delete_webhook(drop_pending_updates=True)

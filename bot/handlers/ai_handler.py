@@ -14,6 +14,7 @@ from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    WebAppInfo,
 )
 
 from bot.config import load_config
@@ -176,6 +177,29 @@ async def _play_result(bot: Bot, chat_id: int, result: dict) -> None:
                 duration=duration,
             )
         await record_download("music")
+
+
+@router.message(F.text == "📱 MINI APP")
+async def ai_menu_miniapp(message: Message) -> None:
+    base_url = (
+        _config.webhook_base_url.rstrip("/")
+        if _config.webhook_base_url
+        else "https://melody-music-station-bot.onrender.com"
+    )
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🎵 Mini Appni ochish",
+                    web_app=WebAppInfo(url=f"{base_url}/app"),
+                )
+            ]
+        ]
+    )
+    await message.answer(
+        "📱 <b>Mini App</b>\n\nSaqlangan musiqalar, AI qidiruv va toza MP3 shu yerda.",
+        reply_markup=markup,
+    )
 
 
 @router.message(F.text == "🎵 MUSIC SEARCH")

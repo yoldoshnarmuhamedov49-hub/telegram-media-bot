@@ -310,6 +310,7 @@ def user_main_reply_keyboard(include_admin: bool = False) -> ReplyKeyboardMarkup
         [KeyboardButton(text="🤖 AI MUSIC ASSISTANT"), KeyboardButton(text="✨ AI RECOMMENDATIONS")],
         [KeyboardButton(text="🎧 AUDIO RECOGNITION"), KeyboardButton(text="📀 AI PLAYLIST CREATOR")],
         [KeyboardButton(text="❤️ FAVORITES"), KeyboardButton(text="🕘 SEARCH HISTORY")],
+        [KeyboardButton(text="📱 MINI APP")],
         [KeyboardButton(text="⚙️ SETTINGS")],
     ]
     if include_admin:

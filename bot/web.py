@@ -15,6 +15,7 @@ from aiohttp import web
 
 from bot.config import Config, load_config
 from bot.constants import KEEP_ALIVE_INTERVAL_SECONDS
+from bot.miniapp_api import register_miniapp_routes
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +41,7 @@ def create_web_app(
     background_tasks: set[asyncio.Task[Any]],
 ) -> web.Application:
     app = web.Application()
+    register_miniapp_routes(app, config)
 
     async def health(_request: web.Request) -> web.Response:
         payload = {"status": "alive", "ts": int(time.time())}
