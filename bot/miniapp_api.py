@@ -235,7 +235,13 @@ def register_miniapp_routes(app: web.Application, config: Config) -> None:
     html_path = Path(__file__).with_name("miniapp.html")
 
     async def miniapp_page(_request: web.Request) -> web.StreamResponse:
-        return web.FileResponse(html_path)
+        return web.FileResponse(
+            html_path,
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma": "no-cache",
+            },
+        )
 
     async def api_search(request: web.Request) -> web.JSONResponse:
         raw_user_id = _user_id_from_request(request, config)

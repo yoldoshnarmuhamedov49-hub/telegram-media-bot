@@ -136,7 +136,7 @@ async def _run() -> None:
             )
             logger.info("Webhook set to %s", config.webhook_url)
             try:
-                miniapp_url = config.webhook_url.rsplit("/webhook", 1)[0] + "/app"
+                miniapp_url = config.webhook_url.rsplit("/webhook", 1)[0] + "/app?v=ny2026"
                 await bot.set_chat_menu_button(
                     menu_button=MenuButtonWebApp(text="🎵 Mini App", web_app=WebAppInfo(url=miniapp_url))
                 )

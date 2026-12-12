@@ -191,7 +191,7 @@ async def ai_menu_miniapp(message: Message) -> None:
             [
                 InlineKeyboardButton(
                     text="🎵 Mini Appni ochish",
-                    web_app=WebAppInfo(url=f"{base_url}/app"),
+                    web_app=WebAppInfo(url=f"{base_url}/app?v=ny2026"),
                 )
             ]
         ]

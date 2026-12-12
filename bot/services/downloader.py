@@ -134,6 +134,7 @@ def _search_soundcloud_sync_once(query: str, impersonate: bool = False) -> list[
             "no_warnings": True,
             "skip_download": True,
             "playlistend": 25,
+            "socket_timeout": 6,
         }
     )
     with YoutubeDL(options) as ydl:
@@ -250,6 +251,7 @@ def _search_youtube_web_sync(query: str) -> list[dict[str, Any]]:
             "no_warnings": True,
             "skip_download": True,
             "playlistend": 20,
+            "socket_timeout": 8,
         }
     )
     with YoutubeDL(options) as ydl:
@@ -377,7 +379,7 @@ async def _fetch_hitmotop_bytes(query: str) -> bytes:
     try:
         from curl_cffi.requests import AsyncSession
 
-        async with AsyncSession(impersonate="chrome", timeout=8) as session:
+        async with AsyncSession(impersonate="chrome", timeout=5) as session:
             response = await session.get(url)
             content = getattr(response, "content", b"")
             if isinstance(content, bytes) and content:
@@ -388,7 +390,7 @@ async def _fetch_hitmotop_bytes(query: str) -> bytes:
     except Exception as exc:
         logger.debug("Hitmotop curl_cffi failed, falling back to aiohttp: %s", exc)
     headers = {"User-Agent": USER_AGENT, "Accept-Language": "ru-RU,ru;q=0.9"}
-    timeout = aiohttp.ClientTimeout(total=12)
+    timeout = aiohttp.ClientTimeout(total=6)
     async with aiohttp.ClientSession(headers=headers, timeout=timeout) as session:
         async with session.get(url, allow_redirects=True) as response:
             return await response.read()
@@ -597,7 +599,7 @@ async def _complete_search(
     if pending_by_name:
         done_names, pending_names = await asyncio.wait(
             set(pending_by_name.values()),
-            timeout=6,
+            timeout=3,
         )
         for name, task in pending_by_name.items():
             if task in done_names:
@@ -623,7 +625,7 @@ async def search_first_page(
         return cached[:limit], None
 
     tasks = _source_tasks(clean_query)
-    done, pending = await asyncio.wait(set(tasks.values()), timeout=2.0)
+    done, pending = await asyncio.wait(set(tasks.values()), timeout=1.2)
     by_name: dict[str, list[dict[str, Any]]] = {}
     pending_by_name: dict[str, asyncio.Task[list[dict[str, Any]]]] = {}
     for name, task in tasks.items():
@@ -632,7 +634,7 @@ async def search_first_page(
         else:
             pending_by_name[name] = task
     merged = rank_results(clean_query, None, _merge_results(_ordered_lists(by_name), limit), limit=limit)
-    if pending_by_name and len(merged) >= 10:
+    if pending_by_name and len(merged) >= 5:
         background = asyncio.create_task(
             _complete_search(query_key, by_name, pending_by_name, limit)
         )
@@ -646,7 +648,7 @@ async def search_first_page(
                 _cancel_and_consume(task)
                 by_name[name] = []
         merged = rank_results(clean_query, None, _merge_results(_ordered_lists(by_name), limit), limit=limit)
-    if len(merged) < 10:
+    if len(merged) < 5:
         second_tasks = _source_tasks(clean_query)
         done3, _pending3 = await asyncio.wait(set(second_tasks.values()), timeout=5)
         second_by_name: dict[str, list[dict[str, Any]]] = {}
@@ -984,7 +986,12 @@ async def _download_fallback_once(result: dict[str, Any], directory: str) -> tup
     query = f"{performer} {title}".strip() or title
     if not query:
         raise MediaDownloadError("Fallback uchun so'rov topilmadi.")
-    candidates = await search_music(query, limit=30)
+    candidates, bg_task = await search_first_page(query, limit=30)
+    if bg_task is not None and len(candidates) < 10:
+        try:
+            candidates = await asyncio.wait_for(bg_task, timeout=3)
+        except Exception as exc:
+            logger.debug("Fallback background search skipped: %s", exc)
     priority = {"hitmotop": 0, "soundcloud": 1, "youtube": 2, "audius": 3}
     indexed = list(enumerate(candidates))
     indexed.sort(
@@ -1024,6 +1031,9 @@ async def download_track(result: dict[str, Any], directory: str) -> tuple[Path, 
             raise
         except Exception:
             return await _download_fallback_once(result, directory)
+
+    if source == "deezer":
+        return await _download_fallback_once(result, directory)
 
     primary_task = asyncio.create_task(_download_result_once(result, directory))
     fallback_task = asyncio.create_task(_download_fallback_once(result, directory))
