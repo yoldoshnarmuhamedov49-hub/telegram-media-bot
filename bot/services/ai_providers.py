@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import aiohttp
+from dotenv import load_dotenv
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +22,9 @@ class AIConfig:
 
 
 def get_ai_config() -> AIConfig:
+    from pathlib import Path
+
+    load_dotenv(Path(__file__).resolve().parents[2] / ".env", override=False)
     provider = (os.getenv("AI_PROVIDER") or "").strip().lower()
     api_key = (os.getenv("AI_API_KEY") or "").strip()
     model = (os.getenv("AI_MODEL") or "").strip()
@@ -177,6 +181,47 @@ class GeminiProvider:
         return _parse_json_text("\n".join(text_parts))
 
 
+class PollinationsProvider:
+    name = "pollinations"
+
+    def __init__(self, model: str = "") -> None:
+        self.model = model or "openai-fast"
+
+    async def understand(self, text: str) -> dict[str, Any] | None:
+        import urllib.parse
+
+        prompt = _intent_prompt(text)
+        models: list[str] = []
+        for candidate in (self.model, "openai-fast", ""):
+            if candidate not in models:
+                models.append(candidate)
+        timeout = aiohttp.ClientTimeout(total=20)
+        headers = {"User-Agent": "Mozilla/5.0"}
+        for model_name in models:
+            url = "https://text.pollinations.ai/" + urllib.parse.quote(prompt, safe="")
+            if model_name:
+                url += "?model=" + urllib.parse.quote(model_name, safe="")
+            try:
+                async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+                    async with session.get(url) as response:
+                        if response.status == 429 or response.status >= 500:
+                            logger.warning("Pollinations temporary failure status=%s", response.status)
+                            continue
+                        if response.status >= 400:
+                            logger.warning("Pollinations rejected request status=%s", response.status)
+                            continue
+                        raw_text = await response.text()
+                        parsed = _parse_json_text(raw_text)
+                        if parsed is not None:
+                            return parsed
+                        logger.debug("Pollinations returned non-JSON text")
+                        return None
+            except Exception as exc:
+                logger.debug("Pollinations request failed: %s", exc)
+                continue
+        return None
+
+
 def _intent_prompt(text: str) -> str:
     return (
         "Parse this Telegram music request into JSON only with keys: "
@@ -189,9 +234,13 @@ def _intent_prompt(text: str) -> str:
 
 def get_provider(config: AIConfig | None = None):
     cfg = config or get_ai_config()
-    if not cfg.enabled or not cfg.api_key or not cfg.provider:
+    if not cfg.enabled or not cfg.provider:
         return None
     provider = cfg.provider.lower()
+    if provider == "pollinations":
+        return PollinationsProvider(cfg.model)
+    if not cfg.api_key:
+        return None
     if provider == "openai":
         return OpenAIProvider(cfg.api_key, cfg.model)
     if provider in ("anthropic", "claude"):
